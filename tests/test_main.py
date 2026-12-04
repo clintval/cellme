@@ -66,6 +66,18 @@ def _patch_cbioportal(monkeypatch: MonkeyPatch, mutation: Mutation) -> None:
     monkeypatch.setattr("cellme.tools.truth_track.StudyCache", _FakeStudyCache)
 
 
+@pytest.fixture(autouse=True)
+def cellosaurus_checks(monkeypatch: MonkeyPatch) -> list[str | None]:
+    """Keep CLI tests offline by recording Cellosaurus checks instead of running them."""
+    checks: list[str | None] = []
+    monkeypatch.setattr(
+        "cellme.tools.truth_track._check_cellosaurus",
+        lambda _records, _context, rrid, _session: checks.append(rrid),
+    )
+    monkeypatch.setattr("cellme.tools.truth_track._ccle_rrid", lambda *_a: "CVCL_0013")
+    return checks
+
+
 @pytest.mark.parametrize("tool", main._tools)
 def test_tools_are_defined(tool: Callable[..., None]) -> None:
     """Test that all command line tools passed to defopt are defined functions."""
@@ -364,3 +376,27 @@ def test_cli_help_uses_the_rich_formatter(
     with pytest.raises(SystemExit):
         main.run()
     assert capsys.readouterr().out.startswith("Usage:")
+
+
+def test_cli_runs_the_cellosaurus_check_with_the_model_rrid(
+    monkeypatch: MonkeyPatch, tmp_path: Path, cellosaurus_checks: list[str | None]
+) -> None:
+    """The DepMap model's RRID is handed to the Cellosaurus check by default."""
+    _patch_depmap(monkeypatch, _snv_on_contig_17("A"))
+    monkeypatch.setattr("sys.argv", ["cellme", "MV4-11", "--output", str(tmp_path / "out.vcf")])
+    main.run()
+    assert cellosaurus_checks == ["CVCL_0064"]
+
+
+def test_cli_skips_the_cellosaurus_check_with_flag(
+    monkeypatch: MonkeyPatch, tmp_path: Path, cellosaurus_checks: list[str | None]
+) -> None:
+    """--skip-cellosaurus-check turns the cross-check off."""
+    _patch_depmap(monkeypatch, _snv_on_contig_17("A"))
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr(
+        "sys.argv", ["cellme", "MV4-11", "--output", str(output), "--skip-cellosaurus-check"]
+    )
+    main.run()
+    assert cellosaurus_checks == []
+    assert output.exists()
