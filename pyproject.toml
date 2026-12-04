@@ -51,9 +51,6 @@ dev = [
     "validate-pyproject[all] ~=0.25",
     "types-requests>=2.32",
 ]
-ipython = [
-    "ipython ~=9.2",
-]
 
 [tool.poe.tasks]
 fix-format = "ruff format"
