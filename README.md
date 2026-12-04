@@ -59,6 +59,21 @@ The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` ar
 Queries are matched case-insensitively, ignoring punctuation, so `MV4-11`, `MV-4-11`, and `mv411` all resolve to the same cell line.
 The DepMap source also accepts a DepMap model ID (`ACH-000045`), a Cellosaurus RRID (`CVCL_0064`), or a full CCLE name such as `MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE`.
 
+## Known-Variant Check
+
+After writing the records, cellme compares them with the driver mutations that [Cellosaurus](https://www.cellosaurus.org/) curates from the literature for the cell line.
+A warning is logged for every curated mutation without a matching call, and when Cellosaurus flags the line as misidentified or contaminated:
+
+```console
+❯ cellme MV4-11 --source ccle_2019
+[WARNING]: Cellosaurus reports FLT3 Internal tandem duplication (FLT3-ITD) in MV411 (CVCL_0064), but cBioPortal CCLE ccle_broad_2019 has no matching call
+```
+
+A curated mutation matches a record in the same gene on the same first residue, so `p.Lys267Argfs*9` matches `K267Rfs*9`; one without a protein change, such as an internal tandem duplication, matches any record in its gene.
+Curated variants that a VCF of small variants omits, such as gene fusions, are summarized in one informational line.
+The check never fails a run: it is skipped with a warning when Cellosaurus cannot be reached and the entry is not cached.
+Pass `--skip-cellosaurus-check` to turn it off.
+
 ## Caching and Offline Use
 
 cellme caches everything it downloads under `$XDG_CACHE_HOME/cellme` (`~/.cache/cellme` when the variable is unset), so a cell line built once can be rebuilt offline.
@@ -67,6 +82,7 @@ cellme caches everything it downloads under `$XDG_CACHE_HOME/cellme` (`~/.cache/
 | ------------- | ---------------------------------------------------------- | --------------------------------------------------------------- |
 | `ccle_2019`   | The study's sample list and each queried cell line's calls | When cBioPortal reports a new import date for the study          |
 | `depmap_24q4` | The release's model and mutation tables                    | Never, since each release is pinned by its file checksums        |
+| Cellosaurus   | Each checked cell line's entry                             | When a new Cellosaurus release is out, checked at most once a day |
 
 On every `ccle_2019` run cellme asks cBioPortal for the study's import date, a request of a few hundred bytes, and clears that study's cache if the date has changed.
 When cBioPortal cannot be reached, cellme logs a warning and uses the cache as is.

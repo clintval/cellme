@@ -13,6 +13,9 @@ from cellme.cbioportal import Mutation
 from cellme.cbioportal import StudyCache
 from cellme.cbioportal import cell_line_name
 from cellme.cbioportal import resolve_sample
+from cellme.cellosaurus import CellosaurusClient
+from cellme.cellosaurus import CellosaurusUnavailableError
+from cellme.cellosaurus import check_known_variants
 from cellme.depmap import DEPMAP_24Q4
 from cellme.depmap import DepMapRelease
 from cellme.depmap import fetch_release_file
@@ -21,7 +24,9 @@ from cellme.depmap import read_mutations
 from cellme.depmap import resolve_model
 from cellme.sources import Source
 from cellme.sources import SourceOptionError
+from cellme.sources import SourceUnavailableError
 from cellme.vcf import TrackContext
+from cellme.vcf import VcfRecord
 from cellme.vcf import build_header
 from cellme.vcf import build_records
 from cellme.vcf import make_anchor_base
@@ -38,7 +43,7 @@ _DEPMAP_RELEASES: dict[Source, DepMapRelease] = {Source.depmap_24q4: DEPMAP_24Q4
 
 def _load_cbioportal(
     query: str, study: str, build: GenomeBuild, session: requests.Session
-) -> tuple[TrackContext, list[Mutation]]:
+) -> tuple[TrackContext, list[Mutation], str | None]:
     """Resolve a query to a CCLE sample on cBioPortal and read its mutations through the cache."""
     cache = StudyCache(study, session=session)
     sample_id = resolve_sample(query, cache.sample_ids())
@@ -51,12 +56,22 @@ def _load_cbioportal(
         source_build=Source.ccle_2019.genome_build,
         target_build=build,
     )
-    return context, mutations
+    return context, mutations, _ccle_rrid(sample_id, session)
+
+
+def _ccle_rrid(sample_id: str, session: requests.Session) -> str | None:
+    """Look up a CCLE sample's Cellosaurus accession in the small DepMap model table."""
+    try:
+        path = fetch_release_file(DEPMAP_24Q4, DEPMAP_24Q4.models, session=session)
+    except (SourceUnavailableError, ValueError) as error:
+        logger.info(f"Cannot map {sample_id} to Cellosaurus through DepMap: {error}")
+        return None
+    return next((model.rrid for model in read_models(path) if model.ccle_name == sample_id), None)
 
 
 def _load_depmap(
     query: str, source: Source, build: GenomeBuild, session: requests.Session
-) -> tuple[TrackContext, list[Mutation]]:
+) -> tuple[TrackContext, list[Mutation], str | None]:
     """Resolve a query to a DepMap model and read its mutations from the cached release."""
     release = _DEPMAP_RELEASES[source]
     models = read_models(fetch_release_file(release, release.models, session=session))
@@ -72,7 +87,24 @@ def _load_depmap(
         target_build=build,
         citation=release.citation,
     )
-    return context, mutations
+    return context, mutations, model.rrid
+
+
+def _check_cellosaurus(
+    records: list[VcfRecord], context: TrackContext, rrid: str | None, session: requests.Session
+) -> None:
+    """Warn about curated Cellosaurus variants the track lacks, never failing the run."""
+    try:
+        client = CellosaurusClient(session=session)
+        rrid = rrid or client.find_rrid(context.cell_line)
+        if rrid is None:
+            logger.info(f"Skipping the Cellosaurus check: no single entry for {context.cell_line}")
+            return
+        entry = client.entry(rrid)
+    except (requests.RequestException, CellosaurusUnavailableError, KeyError, ValueError) as error:
+        logger.warning(f"Skipping the Cellosaurus check: {error}")
+        return
+    check_known_variants(entry, records, cell_line=context.cell_line, source=context.source)
 
 
 def truth_track(
@@ -86,6 +118,7 @@ def truth_track(
     study: str | None = None,
     raise_on_liftover_fails: bool = False,
     skip_ref_mismatch: bool = False,
+    skip_cellosaurus_check: bool = False,
 ) -> None:
     """
     Write a truth-track VCF of a human cell line's known somatic mutations.
@@ -104,6 +137,14 @@ def truth_track(
     Every source is cached under ``$XDG_CACHE_HOME/cellme``, so a cell line that
     was built once can be rebuilt offline. The cBioPortal cache is cleared
     whenever cBioPortal reports that the study was re-imported.
+
+    After the records are built they are compared with the variants Cellosaurus
+    curates from the literature for the cell line. A warning is logged for every
+    curated mutation without a matching call, such as an internal tandem
+    duplication the source missed, and when Cellosaurus flags the line as
+    misidentified or contaminated. The check only warns and is skipped when
+    Cellosaurus cannot be reached and the entry is not cached; pass
+    ``--skip-cellosaurus-check`` to turn it off.
 
     When the target build differs from the source build every coordinate is
     lifted with a UCSC chain file, reverse-complementing the alleles of any
@@ -152,15 +193,19 @@ def truth_track(
         skip_ref_mismatch: Drop and warn on a record whose REF allele does not
             match the reference instead of aborting the run. Has no effect unless
             ``reference`` is supplied.
+        skip_cellosaurus_check: Do not compare the records with the variants
+            Cellosaurus curates for the cell line.
     """
     if study is not None and source is not Source.ccle_2019:
         raise SourceOptionError(f"--study only applies to --source {Source.ccle_2019}.")
     with requests.Session() as session:
         session.headers["User-Agent"] = f"cellme/{__version__}"
         if source is Source.ccle_2019:
-            context, mutations = _load_cbioportal(query, study or DEFAULT_STUDY, build, session)
+            context, mutations, rrid = _load_cbioportal(
+                query, study or DEFAULT_STUDY, build, session
+            )
         else:
-            context, mutations = _load_depmap(query, source, build, session)
+            context, mutations, rrid = _load_depmap(query, source, build, session)
     logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id!r}")
 
     lift_position = make_lifter(context.source_build, build)
@@ -179,6 +224,10 @@ def truth_track(
         logger.warning(
             f"Dropped {dropped} of {len(mutations)} mutations while building {str(build)!r}"
         )
+    if not skip_cellosaurus_check:
+        with requests.Session() as session:
+            session.headers["User-Agent"] = f"cellme/{__version__}"
+            _check_cellosaurus(records, context, rrid, session)
     contig_map = make_reference_contig_map(reference) if reference is not None else None
     header = build_header(context, __version__, contig_style=contig_style, reference=reference)
     write_vcf(records, header, output, contig_style=contig_style, contig_map=contig_map)
