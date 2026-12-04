@@ -50,9 +50,19 @@ def _write_reference(tmp_path: Path) -> Path:
 
 
 def _patch_cbioportal(monkeypatch: MonkeyPatch, mutation: Mutation) -> None:
-    """Stub the cBioPortal fetches so the CLI runs offline against one sample and mutation."""
-    monkeypatch.setattr("cellme.tools.truth_track.fetch_sample_ids", lambda *_a, **_k: [SAMPLE_ID])
-    monkeypatch.setattr("cellme.tools.truth_track.fetch_mutations", lambda *_a, **_k: [mutation])
+    """Stub the cBioPortal study cache so the CLI runs offline against one sample and mutation."""
+
+    class _FakeStudyCache:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def sample_ids(self) -> list[str]:
+            return [SAMPLE_ID]
+
+        def mutations(self, _sample_id: str) -> list[Mutation]:
+            return [mutation]
+
+    monkeypatch.setattr("cellme.tools.truth_track.StudyCache", _FakeStudyCache)
 
 
 @pytest.mark.parametrize("tool", main._tools)

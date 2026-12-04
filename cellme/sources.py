@@ -9,6 +9,10 @@ class SourceOptionError(ValueError):
     """Raised when a command-line option does not apply to the selected source."""
 
 
+class SourceUnavailableError(RuntimeError):
+    """Raised when a source cannot be reached and the data needed is not cached."""
+
+
 class Source(StrEnum):
     """
     A somatic mutation source for a cell line truth track.
