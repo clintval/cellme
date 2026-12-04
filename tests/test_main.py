@@ -1,3 +1,4 @@
+import logging
 from inspect import isfunction
 from pathlib import Path
 from typing import Callable
@@ -337,3 +338,29 @@ def test_cli_defaults_to_the_depmap_source(monkeypatch: MonkeyPatch, tmp_path: P
     main.run()
     with pysam.VariantFile(str(output)) as vcf:
         assert "##cellme_sourceStudy=DepMap Public 24Q4" in str(vcf.header)
+
+
+@pytest.mark.parametrize("is_terminal", [True, False])
+def test_setup_logging_uses_rich_only_on_a_terminal(
+    monkeypatch: MonkeyPatch, is_terminal: bool
+) -> None:
+    """A terminal gets rich records; redirected standard error keeps plain one-line records."""
+    from rich.logging import RichHandler
+
+    monkeypatch.setattr("sys.stderr.isatty", lambda: is_terminal)
+    main.setup_logging()
+    (handler,) = logging.getLogger().handlers
+    assert isinstance(handler, RichHandler) is is_terminal
+    if not is_terminal:
+        assert handler.formatter is not None
+        assert handler.formatter._fmt == main._PLAIN_FORMAT
+
+
+def test_cli_help_uses_the_rich_formatter(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+) -> None:
+    """`cellme --help` is rendered by rich-argparse, which titles its sections."""
+    monkeypatch.setattr("sys.argv", ["cellme", "--help"])
+    with pytest.raises(SystemExit):
+        main.run()
+    assert capsys.readouterr().out.startswith("Usage:")

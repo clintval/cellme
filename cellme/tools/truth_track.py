@@ -42,7 +42,7 @@ def _load_cbioportal(
     """Resolve a query to a CCLE sample on cBioPortal and read its mutations through the cache."""
     cache = StudyCache(study, session=session)
     sample_id = resolve_sample(query, cache.sample_ids())
-    logger.info(f"Resolved {query!r} to CCLE sample {sample_id}")
+    logger.info(f"Resolved {query!r} to CCLE sample {sample_id!r}")
     mutations = cache.mutations(sample_id)
     context = TrackContext(
         cell_line=cell_line_name(sample_id),
@@ -61,7 +61,7 @@ def _load_depmap(
     release = _DEPMAP_RELEASES[source]
     models = read_models(fetch_release_file(release, release.models, session=session))
     model = resolve_model(query, models)
-    logger.info(f"Resolved {query!r} to DepMap model {model.model_id} ({model.cell_line_name})")
+    logger.info(f"Resolved {query!r} to DepMap model {model.model_id!r} ({model.cell_line_name!r})")
     table = fetch_release_file(release, release.mutations, session=session)
     mutations = read_mutations(table, model)
     context = TrackContext(
@@ -161,7 +161,7 @@ def truth_track(
             context, mutations = _load_cbioportal(query, study or DEFAULT_STUDY, build, session)
         else:
             context, mutations = _load_depmap(query, source, build, session)
-    logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id}")
+    logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id!r}")
 
     lift_position = make_lifter(context.source_build, build)
     reference_lookup = make_reference_lookup(reference)
@@ -176,8 +176,10 @@ def truth_track(
         skip_ref_mismatch=skip_ref_mismatch,
     )
     if dropped:
-        logger.warning(f"Dropped {dropped} of {len(mutations)} mutations while building {build}")
+        logger.warning(
+            f"Dropped {dropped} of {len(mutations)} mutations while building {str(build)!r}"
+        )
     contig_map = make_reference_contig_map(reference) if reference is not None else None
     header = build_header(context, __version__, contig_style=contig_style, reference=reference)
     write_vcf(records, header, output, contig_style=contig_style, contig_map=contig_map)
-    logger.info(f"Wrote {len(records)} records for {context.cell_line} on {build}")
+    logger.info(f"Wrote {len(records)} records for {context.cell_line!r} on {str(build)!r}")

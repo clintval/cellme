@@ -432,12 +432,12 @@ class StudyCache:
         try:
             version = fetch_study_version(self.study, session=self.session, base_url=self.base_url)
         except (requests.ConnectionError, requests.Timeout):
-            logger.warning(f"cBioPortal is unreachable; using the cached copy of {self.study}")
+            logger.warning(f"cBioPortal is unreachable; using the cached copy of {self.study!r}")
             return False
         stored = read_json(self.root / "version.json")
         if stored != {"importDate": version}:
             if stored is not None:
-                logger.info(f"{self.study} was re-imported on {version}; refreshing its cache")
+                logger.info(f"{self.study!r} was re-imported on {version!r}; refreshing its cache")
             shutil.rmtree(self.root, ignore_errors=True)
             write_json(self.root / "version.json", {"importDate": version})
         return True
