@@ -1,4 +1,5 @@
 import logging
+import shlex
 import sys
 from collections.abc import Callable
 
@@ -60,7 +61,7 @@ def run() -> None:
     """Set up logging, then hand over to defopt for running the command line tool."""
     setup_logging()
     logger = logging.getLogger("cellme")
-    logger.info("Executing: " + " ".join(sys.argv))
+    logger.info(f"Executing: {shlex.join(sys.argv)!r}")
     (command,) = _tools
     try:
         # Parse --build through GenomeBuild so its hidden GRCh aliases are accepted

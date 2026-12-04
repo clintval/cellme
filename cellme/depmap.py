@@ -183,7 +183,7 @@ def fetch_release_file(
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(destination.name + ".part")
-    logger.info(f"Downloading {release.label} {file.name} to {destination}")
+    logger.info(f"Downloading {release.label!r} {file.name!r} to {destination}")
     http = session or requests
     digest = hashlib.md5()
     try:
