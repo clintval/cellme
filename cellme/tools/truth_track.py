@@ -9,10 +9,19 @@ from cellme import __version__
 from cellme.builds import ContigStyle
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import DEFAULT_STUDY
+from cellme.cbioportal import Mutation
 from cellme.cbioportal import cell_line_name
 from cellme.cbioportal import fetch_mutations
 from cellme.cbioportal import fetch_sample_ids
 from cellme.cbioportal import resolve_sample
+from cellme.depmap import DEPMAP_24Q4
+from cellme.depmap import DepMapRelease
+from cellme.depmap import fetch_release_file
+from cellme.depmap import read_models
+from cellme.depmap import read_mutations
+from cellme.depmap import resolve_model
+from cellme.sources import Source
+from cellme.sources import SourceOptionError
 from cellme.vcf import TrackContext
 from cellme.vcf import build_header
 from cellme.vcf import build_records
@@ -24,31 +33,80 @@ from cellme.vcf import write_vcf
 
 logger = logging.getLogger("cellme")
 
-CCLE_BUILD: GenomeBuild = GenomeBuild.hg19
-"""CCLE reports its coordinates against GRCh37 (hg19), the source build for lifting."""
+_DEPMAP_RELEASES: dict[Source, DepMapRelease] = {Source.depmap_24q4: DEPMAP_24Q4}
+"""The DepMap release behind each DepMap source."""
+
+
+def _load_cbioportal(
+    query: str, study: str, build: GenomeBuild, session: requests.Session
+) -> tuple[TrackContext, list[Mutation]]:
+    """Resolve a query to a CCLE sample on cBioPortal and fetch its mutations."""
+    sample_ids = fetch_sample_ids(study, session=session)
+    sample_id = resolve_sample(query, sample_ids)
+    logger.info(f"Resolved {query!r} to CCLE sample {sample_id}")
+    mutations = fetch_mutations(study, sample_id, session=session)
+    context = TrackContext(
+        cell_line=cell_line_name(sample_id),
+        sample_id=sample_id,
+        source=f"cBioPortal CCLE {study}",
+        source_build=Source.ccle_2019.genome_build,
+        target_build=build,
+    )
+    return context, mutations
+
+
+def _load_depmap(
+    query: str, source: Source, build: GenomeBuild, session: requests.Session
+) -> tuple[TrackContext, list[Mutation]]:
+    """Resolve a query to a DepMap model and read its mutations from the cached release."""
+    release = _DEPMAP_RELEASES[source]
+    models = read_models(fetch_release_file(release, release.models, session=session))
+    model = resolve_model(query, models)
+    logger.info(f"Resolved {query!r} to DepMap model {model.model_id} ({model.cell_line_name})")
+    table = fetch_release_file(release, release.mutations, session=session)
+    mutations = read_mutations(table, model)
+    context = TrackContext(
+        cell_line=model.cell_line_name,
+        sample_id=model.model_id,
+        source=release.label,
+        source_build=source.genome_build,
+        target_build=build,
+        citation=release.citation,
+    )
+    return context, mutations
 
 
 def truth_track(
     query: str,
     *,
+    source: Source = Source.depmap_24q4,
     build: GenomeBuild = GenomeBuild.hg38,
     contig_style: ContigStyle = ContigStyle.ucsc,
     reference: Path | None = None,
     output: Path | None = None,
-    study: str = DEFAULT_STUDY,
+    study: str | None = None,
     raise_on_liftover_fails: bool = False,
     skip_ref_mismatch: bool = False,
 ) -> None:
     """
-    Write a truth-track VCF of a human cell line's known CCLE mutations.
+    Write a truth-track VCF of a human cell line's known somatic mutations.
 
-    The query is resolved to a Cancer Cell Line Encyclopedia sample, its somatic
-    mutations are fetched from cBioPortal, and each is written as a VCF record on
-    the requested genome build. CCLE coordinates are hg19 (GRCh37); when the
-    target build is hg38 (GRCh38) every coordinate is lifted with a UCSC chain
-    file, reverse-complementing the alleles of any variant that maps to a
-    minus-strand chain block. When the output path ends in ``.gz`` the VCF is BGZF
-    compressed and a tabix ``.tbi`` index is written alongside it.
+    The query is resolved to a cell line in the chosen mutation source, its
+    somatic mutations are read, and each is written as a VCF record on the
+    requested genome build. With the default ``depmap_24q4`` source the mutations
+    come from the DepMap Public 24Q4 release on hg38 (GRCh38), whose release files
+    (about 340 MB) are downloaded on first use and cached under
+    ``$XDG_CACHE_HOME/cellme/depmap`` (``~/.cache/cellme/depmap`` by default).
+    With ``ccle_2019`` they come from the Cancer Cell Line Encyclopedia study
+    ``ccle_broad_2019`` on cBioPortal, on hg19 (GRCh37). DepMap's newer calls
+    recover longer indels, such as FLT3 internal tandem duplications, that the
+    2019 study misses.
+
+    When the target build differs from the source build every coordinate is
+    lifted with a UCSC chain file, reverse-complementing the alleles of any
+    variant that maps to a minus-strand chain block. When the output path ends in
+    ``.gz`` the VCF is BGZF compressed and a tabix ``.tbi`` index is written
+    alongside it.
 
     The contig header lines and every record's CHROM use UCSC chr-prefixed names
     by default (chr1 through chr22, chrX, chrY, and chrM for the mitochondrion),
@@ -67,6 +125,10 @@ def truth_track(
 
     Args:
         query: Cell line identifier, e.g. MOLT-4, MOLT4, or a full CCLE sample id.
+            The DepMap sources also accept a DepMap model id (ACH-000045) or a
+            Cellosaurus RRID (CVCL_0064).
+        source: Mutation source: depmap_24q4 for the DepMap Public 24Q4 release
+            (the default), or ccle_2019 for the 2019 CCLE study on cBioPortal.
         build: Target genome build for the emitted VCF: hg38 or hg19 (the aliases
             GRCh38 and GRCh37 are also accepted).
         contig_style: Naming convention for the emitted contig header lines and
@@ -75,32 +137,30 @@ def truth_track(
         reference: Reference FASTA for the target build. It is used to place
             spec-compliant anchor bases on insertions and deletions and, when
             supplied, to validate that each record's REF allele matches the
-            reference. Without it, indel anchors use a placeholder N and are
-            marked ANCHOR=placeholder and no REF validation is performed.
+            reference. Without it, indel anchors come from the source when it
+            reports them on the target build and are marked ANCHOR=source, and
+            otherwise use a placeholder N marked ANCHOR=placeholder; no REF
+            validation is performed.
         output: Output VCF path. Writes to standard output when omitted.
-        study: cBioPortal study identifier to query.
+        study: cBioPortal study identifier to query in place of ccle_broad_2019.
+            Only valid with the ccle_2019 source.
         raise_on_liftover_fails: Abort the run on a variant that cannot be lifted
             to the target build instead of dropping it with a warning.
         skip_ref_mismatch: Drop and warn on a record whose REF allele does not
             match the reference instead of aborting the run. Has no effect unless
             ``reference`` is supplied.
     """
+    if study is not None and source is not Source.ccle_2019:
+        raise SourceOptionError(f"--study only applies to --source {Source.ccle_2019}.")
     with requests.Session() as session:
         session.headers["User-Agent"] = f"cellme/{__version__}"
-        sample_ids = fetch_sample_ids(study, session=session)
-        sample_id = resolve_sample(query, sample_ids)
-        logger.info(f"Resolved {query!r} to CCLE sample {sample_id}")
-        mutations = fetch_mutations(study, sample_id, session=session)
-    logger.info(f"Fetched {len(mutations)} mutations for {sample_id}")
+        if source is Source.ccle_2019:
+            context, mutations = _load_cbioportal(query, study or DEFAULT_STUDY, build, session)
+        else:
+            context, mutations = _load_depmap(query, source, build, session)
+    logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id}")
 
-    context = TrackContext(
-        cell_line=cell_line_name(sample_id),
-        sample_id=sample_id,
-        study=study,
-        source_build=CCLE_BUILD,
-        target_build=build,
-    )
-    lift_position = make_lifter(CCLE_BUILD, build)
+    lift_position = make_lifter(context.source_build, build)
     reference_lookup = make_reference_lookup(reference)
     anchor_base = make_anchor_base(reference_lookup)
     records, dropped = build_records(
