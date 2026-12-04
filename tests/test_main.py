@@ -11,6 +11,7 @@ from pytest import MonkeyPatch
 from cellme import __version__
 from cellme import main
 from cellme.cbioportal import Mutation
+from cellme.depmap import DepMapModel
 
 SAMPLE_ID = "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE"
 
@@ -234,3 +235,75 @@ def test_cli_writes_records_when_reference_matches(
     main.run()
     with pysam.VariantFile(str(output)) as vcf:
         assert [record.info["GENE"] for record in vcf] == ["TP53"]
+
+
+def _patch_depmap(monkeypatch: MonkeyPatch, mutation: Mutation) -> None:
+    """Stub the DepMap release so the CLI runs offline against one model and mutation."""
+    model = DepMapModel("ACH-000045", "MV4-11", "MV411", None, "CVCL_0064", "Myeloid")
+    monkeypatch.setattr("cellme.tools.truth_track.fetch_release_file", lambda *_a, **_k: Path())
+    monkeypatch.setattr("cellme.tools.truth_track.read_models", lambda _path: [model])
+    monkeypatch.setattr("cellme.tools.truth_track.read_mutations", lambda *_a: [mutation])
+
+
+def test_cli_help_lists_the_source_flag(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+) -> None:
+    """`cellme --help` should advertise the source flag and its choices."""
+    monkeypatch.setattr("sys.argv", ["cellme", "--help"])
+    with pytest.raises(SystemExit):
+        main.run()
+    assert "{ccle_2019,depmap_24q4}" in capsys.readouterr().out
+
+
+def test_cli_depmap_source_writes_native_hg38_records(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """With --source depmap_24q4 the GRCh38 calls are written unlifted with the source anchor."""
+    insertion = Mutation(
+        gene="FLT3",
+        entrez_gene_id=2322,
+        chromosome="13",
+        start_position=28034117,
+        end_position=28034118,
+        reference_allele="-",
+        variant_allele="GAT",
+        protein_change="D600_L601insX",
+        variant_class="In_Frame_Ins",
+        variant_type="INS",
+        ncbi_build="GRCh38",
+        refseq_mrna_id=None,
+        protein_pos_start=600,
+        protein_pos_end=601,
+        anchor_base="A",
+    )
+    _patch_depmap(monkeypatch, insertion)
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr(
+        "sys.argv", ["cellme", "MV4-11", "--source", "depmap_24q4", "--output", str(output)]
+    )
+    main.run()
+    with pysam.VariantFile(str(output)) as vcf:
+        assert "##cellme_sourceStudy=DepMap Public 24Q4" in str(vcf.header)
+        (record,) = list(vcf)
+    assert (record.contig, record.pos, record.ref, record.alts) == (
+        "chr13",
+        28034117,
+        "A",
+        ("AGAT",),
+    )
+    assert record.info["SAMPLE_ID"] == "ACH-000045"
+    assert record.info["ANCHOR"] == "source"
+    assert "LIFTED" not in record.info
+
+
+def test_cli_rejects_study_with_a_depmap_source(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+) -> None:
+    """--study is a cBioPortal option, so pairing it with DepMap should fail fast."""
+    monkeypatch.setattr(
+        "sys.argv", ["cellme", "MV4-11", "--source", "depmap_24q4", "--study", "other"]
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        main.run()
+    assert exc_info.value.code == 1
+    assert "--study only applies to --source ccle_2019" in capsys.readouterr().err

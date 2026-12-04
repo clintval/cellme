@@ -46,7 +46,7 @@ class AmbiguousCellLineError(CellLineError):
 @dataclass(frozen=True)
 class Mutation:
     """
-    A single somatic mutation call for one cell line in the CCLE study.
+    A single somatic mutation call for one cell line.
 
     The fields mirror the subset of the cBioPortal mutation record needed to
     build a VCF record. Insertions and deletions follow the MAF convention in
@@ -67,6 +67,8 @@ class Mutation:
     refseq_mrna_id: str | None
     protein_pos_start: int | None
     protein_pos_end: int | None
+    anchor_base: str | None = None
+    """The reference base left of an indel on the source build, when the source reports it."""
 
 
 def _clean(value: object) -> str | None:

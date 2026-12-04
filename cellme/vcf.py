@@ -1,4 +1,4 @@
-"""Conversion of CCLE mutations into a sorted, well-described truth-track VCF."""
+"""Conversion of cell line mutations into a sorted, well-described truth-track VCF."""
 
 import logging
 from collections.abc import Callable
@@ -211,7 +211,7 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "PROTEIN_CHANGE",
         "1",
         "String",
-        "Protein-level change in CCLE short form (HGVS p.-like), e.g. R306*",
+        "Protein-level change in short form (HGVS p.-like), e.g. R306*",
     ),
     InfoField(
         "VARIANT_CLASS",
@@ -223,10 +223,15 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "VARIANT_TYPE",
         "1",
         "String",
-        "Sequence alteration type reported by CCLE: SNP, DNP, INS, or DEL",
+        "Sequence alteration type: SNP, DNP, TNP, ONP, INS, or DEL",
     ),
     InfoField("CELL_LINE", "1", "String", "Cell line resolved from the query"),
-    InfoField("SAMPLE_ID", "1", "String", "CCLE sample identifier for the cell line"),
+    InfoField(
+        "SAMPLE_ID",
+        "1",
+        "String",
+        "Source identifier for the cell line: a CCLE sample id or a DepMap model id",
+    ),
     InfoField("ENTREZ", "1", "Integer", "NCBI Entrez gene identifier"),
     InfoField("REFSEQ", "1", "String", "RefSeq mRNA accession for the annotated transcript"),
     InfoField("PROTEIN_POS", "1", "String", "Affected protein position or range, 1-based"),
@@ -234,7 +239,7 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "SOURCE",
         "1",
         "String",
-        "Source database and study, e.g. cBioPortal CCLE ccle_broad_2019",
+        "Source database and release, e.g. cBioPortal CCLE ccle_broad_2019 or DepMap Public 24Q4",
     ),
     InfoField(
         "ORIGINAL_BUILD",
@@ -258,7 +263,8 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "ANCHOR",
         "1",
         "String",
-        "Provenance of the indel anchor base: reference (from --reference) or placeholder (N)",
+        "Provenance of the indel anchor base: reference (from --reference), "
+        "source (reported by the mutation source), or placeholder (N)",
     ),
 )
 """The complete, ordered INFO schema emitted by cellme."""
@@ -270,9 +276,12 @@ class TrackContext:
 
     cell_line: str
     sample_id: str
-    study: str
+    source: str
+    """The source database and release, e.g. ``cBioPortal CCLE ccle_broad_2019``."""
     source_build: GenomeBuild
     target_build: GenomeBuild
+    citation: str | None = None
+    """The DOI and license of the source release, when it asks for attribution."""
 
 
 @dataclass(frozen=True)
@@ -328,7 +337,7 @@ def _original_locus(mutation: Mutation) -> str:
     """
     Format the pre-liftover locus in UCSC position syntax.
 
-    CCLE contigs arrive without a ``chr`` prefix, so one is added. A variant
+    Source contigs are held without a ``chr`` prefix, so one is added. A variant
     spanning a single base is rendered as ``chrom:pos``; a wider variant is
     rendered as the range ``chrom:start-end`` using the original coordinates.
 
@@ -380,7 +389,7 @@ def _build_info(
     protein_position = _format_protein_position(mutation)
     if protein_position is not None:
         info["PROTEIN_POS"] = protein_position
-    info["SOURCE"] = f"cBioPortal CCLE {context.study}"
+    info["SOURCE"] = context.source
     info["ORIGINAL_BUILD"] = context.source_build.grch_name
     if lifted:
         info["ORIGINAL_LOCUS"] = _original_locus(mutation)
@@ -424,23 +433,35 @@ def _lift(
 
 
 def _resolve_anchor(
-    anchor_base: AnchorBase | None, chromosome: str, position: int
+    anchor_base: AnchorBase | None,
+    mutation: Mutation,
+    position: int,
+    *,
+    lifted: bool,
 ) -> tuple[str, str]:
     """
     Resolve the indel anchor base and its provenance at a target position.
 
+    The target reference wins when one is supplied. Otherwise the anchor the
+    source reported is used, but only when no liftover happened, since a lifted
+    indel's left neighbor on the target build may be a different base.
+
     Args:
         anchor_base: A callable returning the target reference base, or None.
-        chromosome: The contig of the anchor position.
+        mutation: The source mutation, which may carry its own anchor base.
         position: The 1-based anchor position on the target build.
+        lifted: Whether the coordinate was lifted to the target build.
 
     Returns:
-        A tuple of the anchor base and its provenance, ``reference`` when read
-        from the target FASTA or ``placeholder`` when it falls back to ``N``.
+        A tuple of the anchor base and its provenance: ``reference`` when read
+        from the target FASTA, ``source`` when reported by the mutation source,
+        or ``placeholder`` when it falls back to ``N``.
     """
-    if anchor_base is None:
-        return "N", "placeholder"
-    return anchor_base(chromosome, position), "reference"
+    if anchor_base is not None:
+        return anchor_base(mutation.chromosome, position), "reference"
+    if mutation.anchor_base and not lifted:
+        return mutation.anchor_base.upper(), "source"
+    return "N", "placeholder"
 
 
 def _lift_span(
@@ -484,7 +505,7 @@ def build_record(
     anchor_base: AnchorBase | None,
 ) -> VcfRecord | None:
     """
-    Convert one CCLE mutation into a VCF record on the target build.
+    Convert one source mutation into a VCF record on the target build.
 
     Coordinates are lifted with strand awareness: a source that maps to a
     minus-strand chain block is placed at the lifted position of its left-most
@@ -492,7 +513,8 @@ def build_record(
     emitted REF sits on the target build's forward strand. Insertions and
     deletions are left-anchored, so a deletion carries the reference base to the
     left of the deleted sequence and an insertion the base preceding the insertion
-    point; the anchor base is read from the target reference when one is supplied.
+    point; the anchor base is read from the target reference when one is supplied,
+    and otherwise taken from the source when it reports one and no liftover is needed.
 
     Args:
         mutation: The source mutation to convert.
@@ -517,6 +539,7 @@ def build_record(
     reference_allele = mutation.reference_allele.upper()
     variant_allele = mutation.variant_allele.upper()
 
+    lifted = lift_position is not None
     anchor_source: str | None = None
     if is_deletion:
         low, _high, negative = _lift_span(lift_position, mutation, context)
@@ -524,16 +547,18 @@ def build_record(
         if position < 1:
             return None
         deleted = _reverse_complement(reference_allele) if negative else reference_allele
-        anchor, anchor_source = _resolve_anchor(anchor_base, mutation.chromosome, position)
+        anchor, anchor_source = _resolve_anchor(anchor_base, mutation, position, lifted=lifted)
         reference_allele = anchor + deleted
         variant_allele = anchor
     elif is_insertion:
-        lifted = _lift(lift_position, mutation, context, mutation.start_position)
-        position = lifted.position - 1 if lifted.negative_strand else lifted.position
+        coordinate = _lift(lift_position, mutation, context, mutation.start_position)
+        position = coordinate.position - 1 if coordinate.negative_strand else coordinate.position
         if position < 1:
             return None
-        inserted = _reverse_complement(variant_allele) if lifted.negative_strand else variant_allele
-        anchor, anchor_source = _resolve_anchor(anchor_base, mutation.chromosome, position)
+        inserted = (
+            _reverse_complement(variant_allele) if coordinate.negative_strand else variant_allele
+        )
+        anchor, anchor_source = _resolve_anchor(anchor_base, mutation, position, lifted=lifted)
         reference_allele = anchor
         variant_allele = anchor + inserted
     else:
@@ -545,12 +570,7 @@ def build_record(
             reference_allele = _reverse_complement(reference_allele)
             variant_allele = _reverse_complement(variant_allele)
 
-    info = _build_info(
-        mutation,
-        context,
-        lifted=lift_position is not None,
-        anchor_source=anchor_source,
-    )
+    info = _build_info(mutation, context, lifted=lifted, anchor_source=anchor_source)
     return VcfRecord(
         contig=mutation.chromosome,
         position=position,
@@ -826,7 +846,9 @@ def build_header(
         header.add_line(f"##reference={context.target_build.grch_name}")
     header.add_line(f"##cellme_cellLine={context.cell_line}")
     header.add_line(f"##cellme_sampleId={context.sample_id}")
-    header.add_line(f"##cellme_sourceStudy=cBioPortal CCLE {context.study}")
+    header.add_line(f"##cellme_sourceStudy={context.source}")
+    if context.citation is not None:
+        header.add_line(f"##cellme_sourceCitation={context.citation}")
     header.add_line(f"##cellme_sourceBuild={context.source_build.grch_name}")
     if reference is not None:
         fasta = pysam.FastaFile(str(reference))

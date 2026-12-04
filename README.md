@@ -14,9 +14,19 @@ Convert a human cell line identifier into a truth-track VCF of its known mutatio
 
 ## Introduction
 
-cellme builds a truth/known VCF for a cell line by resolving a name such as `MOLT-4` to a [Cancer Cell Line Encyclopedia](https://sites.broadinstitute.org/ccle/) sample, fetching that sample's somatic mutations from the [cBioPortal](https://www.cbioportal.org/) REST API, and writing them as a sorted VCF.
-The mutation source is the `ccle_broad_2019` study.
-CCLE reports its coordinates against hg19 (GRCh37); by default cellme lifts them to hg38 (GRCh38), and `--build hg19` keeps the native coordinates.
+cellme builds a truth/known VCF for a cell line by resolving a name such as `MOLT-4` to a sample in a mutation source, reading that sample's somatic mutations, and writing them as a sorted VCF.
+Choose the mutation source with `--source`:
+
+| Source                | Mutations                                                                                                           | Native build    |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `ccle_2019` (default) | The [Cancer Cell Line Encyclopedia](https://sites.broadinstitute.org/ccle/) study `ccle_broad_2019`, fetched from the [cBioPortal](https://www.cbioportal.org/) REST API. | hg19 (GRCh37)   |
+| `depmap_24q4`         | The [DepMap](https://depmap.org/) Public 24Q4 model-level somatic mutation calls, downloaded from [figshare](https://doi.org/10.25452/figshare.plus.27993248.v1). | hg38 (GRCh38)   |
+
+Coordinates are lifted to the requested `--build` (hg38 by default) when it differs from the source's native build.
+
+DepMap's newer calls recover longer insertions and deletions that the 2019 CCLE study misses, such as the homozygous FLT3 internal tandem duplication in MV4-11.
+On first use, the DepMap release files (about 340 MB) are downloaded, checked against their pinned MD5 checksums, and cached under `$XDG_CACHE_HOME/cellme/depmap` (`~/.cache/cellme/depmap` by default).
+DepMap data are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), so cellme records the release DOI in a `##cellme_sourceCitation` header line.
 
 ## Installation
 
@@ -34,13 +44,20 @@ Write an hg38 truth track for the cell line MOLT-4 to a file:
 cellme "MOLT-4" --build hg38 --reference /ref/hg38.fa --output MOLT-4.hg38.vcf.gz
 ```
 
+Write an hg38 truth track for the cell line MV4-11 from DepMap:
+
+```console
+cellme "MV4-11" --source depmap_24q4 --reference /ref/hg38.fa --output MV4-11.hg38.vcf.gz
+```
+
 > [!IMPORTANT]
 > Always pass `--reference` with a FASTA for the build you target, as shown above.
-> It ensures the correct anchor bases are set for insertions and deletions.
-> Without it, indel anchor bases fall back to a placeholder `N` and those records are marked `ANCHOR=placeholder`.
+> It ensures the correct anchor bases are set for insertions and deletions and checks every REF allele.
+> Without it, an indel keeps the anchor base its source reported when no liftover was needed (`ANCHOR=source`), and otherwise falls back to a placeholder `N` (`ANCHOR=placeholder`).
 
 The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` are accepted as aliases).
 The query is matched case-insensitively on the leading cell line token, so `MOLT-4`, `MOLT4`, and the full `MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE` sample ID all resolve to the same sample.
+The DepMap source also accepts a DepMap model ID (`ACH-000045`) or a Cellosaurus RRID (`CVCL_0064`).
 
 ## VCF INFO Fields
 
@@ -49,19 +66,21 @@ Every record is annotated with compact, self-describing INFO fields.
 | Key              | Type    | Description                                                                 |
 | ---------------- | ------- | --------------------------------------------------------------------------- |
 | `GENE`           | String  | HUGO gene symbol.                                                           |
-| `PROTEIN_CHANGE` | String  | Protein-level change in CCLE short form (HGVS p.-like), e.g. `R306*`.        |
+| `PROTEIN_CHANGE` | String  | Protein-level change in short form (HGVS p.-like), e.g. `R306*`.             |
 | `VARIANT_CLASS`  | String  | Variant classification (MAF-style), e.g. `Missense_Mutation`.               |
-| `VARIANT_TYPE`   | String  | Sequence alteration type reported by CCLE: `SNP`, `DNP`, `INS`, or `DEL`.    |
+| `VARIANT_TYPE`   | String  | Sequence alteration type: `SNP`, `DNP`, `TNP`, `ONP`, `INS`, or `DEL`.       |
 | `CELL_LINE`      | String  | Cell line resolved from the query.                                          |
-| `SAMPLE_ID`      | String  | CCLE sample identifier for the cell line.                                   |
+| `SAMPLE_ID`      | String  | Source identifier for the cell line: a CCLE sample ID or a DepMap model ID. |
 | `ENTREZ`         | Integer | NCBI Entrez gene identifier.                                                |
 | `REFSEQ`         | String  | RefSeq mRNA accession for the annotated transcript.                        |
 | `PROTEIN_POS`    | String  | Affected protein position or range, 1-based.                                |
-| `SOURCE`         | String  | Source database and study, e.g. `cBioPortal CCLE ccle_broad_2019`.          |
+| `SOURCE`         | String  | Source database and release, e.g. `DepMap Public 24Q4`.                     |
 | `ORIGINAL_BUILD` | String  | Genome build of the source coordinates before any liftover.                 |
 | `ORIGINAL_LOCUS` | String  | Original locus before liftover in UCSC position format, e.g. `chr17:7577022`. |
 | `LIFTED`         | Flag    | Coordinate was lifted from `ORIGINAL_BUILD` to the output reference build.   |
-| `ANCHOR`         | String  | Provenance of the indel anchor base: `reference` or `placeholder`.          |
+| `ANCHOR`         | String  | Provenance of the indel anchor base: `reference`, `source`, or `placeholder`. |
+
+For DepMap, `VARIANT_CLASS` is derived from the VEP consequence the same way DepMap's own MAF export classifies it.
 
 The `ID` column is set to a stable `gene:proteinChange` token where one is available, for example `TP53:R306*`, and falls back to `gene:chrom:pos` otherwise.
 

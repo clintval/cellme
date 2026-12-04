@@ -28,7 +28,7 @@ from cellme.vcf import write_vcf
 CONTEXT = TrackContext(
     cell_line="MOLT4",
     sample_id="MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
-    study="ccle_broad_2019",
+    source="cBioPortal CCLE ccle_broad_2019",
     source_build=GenomeBuild.hg19,
     target_build=GenomeBuild.hg38,
 )
@@ -36,7 +36,7 @@ CONTEXT = TrackContext(
 SAME_BUILD_CONTEXT = TrackContext(
     cell_line="MOLT4",
     sample_id="MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
-    study="ccle_broad_2019",
+    source="cBioPortal CCLE ccle_broad_2019",
     source_build=GenomeBuild.hg19,
     target_build=GenomeBuild.hg19,
 )
@@ -159,6 +159,32 @@ def test_insertion_left_anchors_with_placeholder() -> None:
     assert record is not None
     assert record.reference_allele == "N"
     assert record.alternate_allele == "NT"
+    assert record.info["ANCHOR"] == "placeholder"
+
+
+def test_unlifted_indels_use_the_source_anchor_base_without_a_reference() -> None:
+    deletion = make_mutation(reference_allele="CCCG", variant_allele="-", anchor_base="A")
+    insertion = make_mutation(reference_allele="-", variant_allele="GA", anchor_base="t")
+    for mutation, ref, alt in ((deletion, "ACCCG", "A"), (insertion, "T", "TGA")):
+        record = build_record(mutation, SAME_BUILD_CONTEXT, lift_position=None, anchor_base=None)
+        assert record is not None
+        assert (record.reference_allele, record.alternate_allele) == (ref, alt)
+        assert record.info["ANCHOR"] == "source"
+
+
+def test_reference_anchor_base_wins_over_the_source_anchor_base() -> None:
+    mutation = make_mutation(reference_allele="CCCG", variant_allele="-", anchor_base="A")
+    record = build_record(mutation, SAME_BUILD_CONTEXT, lift_position=None, anchor_base=anchor_is_c)
+    assert record is not None
+    assert record.reference_allele == "CCCCG"
+    assert record.info["ANCHOR"] == "reference"
+
+
+def test_lifted_indels_ignore_the_source_anchor_base() -> None:
+    mutation = make_mutation(reference_allele="CCCG", variant_allele="-", anchor_base="A")
+    record = build_record(mutation, CONTEXT, lift_position=add_offset, anchor_base=None)
+    assert record is not None
+    assert record.reference_allele == "NCCCG"
     assert record.info["ANCHOR"] == "placeholder"
 
 
@@ -530,6 +556,21 @@ def test_header_declares_reference_contigs_and_full_info_schema() -> None:
     assert "##contig=<ID=chr17,length=83257441>" in header_text
     for field in INFO_FIELDS:
         assert f"##INFO=<ID={field.key}," in header_text
+
+
+def test_header_records_the_source_and_its_citation() -> None:
+    context = TrackContext(
+        cell_line="MV4-11",
+        sample_id="ACH-000045",
+        source="DepMap Public 24Q4",
+        source_build=GenomeBuild.hg38,
+        target_build=GenomeBuild.hg38,
+        citation="doi:10.0/x (CC BY 4.0)",
+    )
+    header_text = str(build_header(context, "0.1.0"))
+    assert "##cellme_sourceStudy=DepMap Public 24Q4" in header_text
+    assert "##cellme_sourceCitation=doi:10.0/x (CC BY 4.0)" in header_text
+    assert "##cellme_sourceCitation" not in str(build_header(CONTEXT, "0.1.0"))
 
 
 def test_header_contigs_are_chr_prefixed_by_default() -> None:
