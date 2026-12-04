@@ -57,6 +57,49 @@ _AMINO_ACIDS: dict[str, str] = {
 }
 """One-letter codes of the three-letter amino acid names Cellosaurus writes."""
 
+_THREE_LETTER: re.Pattern[str] = re.compile("|".join(_AMINO_ACIDS))
+"""Any three-letter amino acid name, for rewriting a change in one-letter form."""
+
+_SUBSTITUTION: re.Pattern[str] = re.compile(r"[A-Z*]\d+[A-Z*]")
+"""A single residue changed to another, e.g. ``G12C`` or ``R306*``."""
+
+
+def _short_form(change: str) -> str:
+    """Rewrite a three-letter protein change in one-letter form, e.g. ``Lys267Argfs*9``."""
+    return _THREE_LETTER.sub(lambda match: _AMINO_ACIDS[match.group(0)], change)
+
+
+def _residue(change: str) -> str | None:
+    """Return the first affected residue of a one-letter protein change, e.g. ``K267``."""
+    match = re.match(r"[A-Z*]\d+", change)
+    return match.group(0) if match else None
+
+
+def protein_changes_match(curated: str, called: str) -> bool:
+    """
+    Decide whether a called protein change confirms a curated one.
+
+    Both changes are in one-letter form and must start on the same residue. A
+    substitution must then match exactly, so ``G12C`` is not confirmed by
+    ``G12D``. A frameshift must be called as a frameshift, so ``D74fs*21`` is
+    confirmed by ``D74Gfs*21`` whatever the two sources wrote after ``fs``. Any
+    other change, such as a deletion or an insertion, needs only the residue.
+
+    Args:
+        curated: The curated change, e.g. ``K267Rfs*9``.
+        called: The called change from a record's PROTEIN_CHANGE.
+
+    Returns:
+        True when the called change confirms the curated one.
+    """
+    if _residue(curated) is None or _residue(curated) != _residue(called):
+        return False
+    if _SUBSTITUTION.fullmatch(curated):
+        return called == curated
+    if "fs" in curated:
+        return "fs" in called
+    return True
+
 
 class CellosaurusUnavailableError(RuntimeError):
     """Raised when Cellosaurus cannot be reached and the entry needed is not cached."""
@@ -80,12 +123,17 @@ class KnownVariant:
         return self.variation_type == "Mutation"
 
     @property
-    def residue(self) -> str | None:
-        """The first affected residue in short form, e.g. ``K267``, if a protein change is given."""
-        match = re.search(r"p\.\(?([A-Z][a-z]{2})(\d+)", self.description)
-        if match is None or match.group(1) not in _AMINO_ACIDS:
-            return None
-        return f"{_AMINO_ACIDS[match.group(1)]}{match.group(2)}"
+    def protein_changes(self) -> tuple[str, ...]:
+        """
+        Every protein change the description gives, in one-letter form.
+
+        Cellosaurus may list alternative descriptions in parentheses, as in
+        ``p.Leu450Ter (c.1349delT) (p.Leu450fs)``, and a call matching any of
+        them confirms the variant.
+        """
+        return tuple(
+            _short_form(change) for change in re.findall(r"p\.\(?([^\s,()]+)", self.description)
+        )
 
     @property
     def label(self) -> str:
@@ -255,22 +303,14 @@ class CellosaurusClient:
         return matches.pop() if len(matches) == 1 else None
 
 
-def _record_residue(record: VcfRecord) -> str | None:
-    """Return a record's first affected residue in short form, e.g. ``K267``."""
-    change = record.info.get("PROTEIN_CHANGE")
-    match = re.match(r"([A-Z*])(\d+)", change) if isinstance(change, str) else None
-    return f"{match.group(1)}{match.group(2)}" if match else None
-
-
 def is_called(variant: KnownVariant, records: Iterable[VcfRecord]) -> bool:
     """
     Decide whether a truth track holds a call for a curated variant.
 
-    A variant with a protein change matches a record in the same gene on the
-    same first residue, so ``p.Lys267Argfs*9`` matches ``K267Rfs*9`` even when
-    the two sources describe the frameshift differently. A variant without one,
-    such as an unexplicit internal tandem duplication, matches any record in
-    its gene.
+    A variant with protein changes matches a record in the same gene whose
+    PROTEIN_CHANGE confirms one of them, as :func:`protein_changes_match`
+    decides. A variant without one, such as an unexplicit internal tandem
+    duplication, matches any record in its gene.
 
     Args:
         variant: The curated variant, which must be representable.
@@ -279,11 +319,14 @@ def is_called(variant: KnownVariant, records: Iterable[VcfRecord]) -> bool:
     Returns:
         True when a matching record exists.
     """
-    residue = variant.residue
+    curated = variant.protein_changes
     for record in records:
         if record.info.get("GENE") not in variant.genes:
             continue
-        if residue is None or _record_residue(record) == residue:
+        if not curated:
+            return True
+        called = record.info.get("PROTEIN_CHANGE")
+        if isinstance(called, str) and any(protein_changes_match(c, called) for c in curated):
             return True
     return False
 

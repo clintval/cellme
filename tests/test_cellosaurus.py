@@ -12,6 +12,7 @@ from cellme.cellosaurus import KnownVariant
 from cellme.cellosaurus import _parse_entry
 from cellme.cellosaurus import check_known_variants
 from cellme.cellosaurus import is_called
+from cellme.cellosaurus import protein_changes_match
 from cellme.vcf import VcfRecord
 
 
@@ -71,17 +72,38 @@ def _known(description: str, gene: str = "PTEN") -> KnownVariant:
 
 
 @pytest.mark.parametrize(
-    "description, residue",
+    "description, changes",
     [
-        ("p.Lys267Argfs*9 (c.800delA) (p.Leu265fs, c.795delA)", "K267"),
-        ("p.Gln214Ter (c.640C>T)", "Q214"),
-        ("p.(Gly12Cys)", "G12"),
-        ("Internal tandem duplication (FLT3-ITD)", None),
-        ("c.1234+1G>A", None),
+        ("p.Lys267Argfs*9 (c.800delA) (p.Leu265fs, c.795delA)", ("K267Rfs*9", "L265fs")),
+        ("p.Gln214Ter (c.640C>T)", ("Q214*",)),
+        ("p.(Gly12Cys)", ("G12C",)),
+        ("p.Asp600_Leu601insHisVal", ("D600_L601insHV",)),
+        ("Internal tandem duplication (FLT3-ITD)", ()),
+        ("c.1234+1G>A", ()),
     ],
 )
-def test_known_variant_residue(description: str, residue: str | None) -> None:
-    assert _known(description).residue == residue
+def test_known_variant_protein_changes(description: str, changes: tuple[str, ...]) -> None:
+    assert _known(description).protein_changes == changes
+
+
+@pytest.mark.parametrize(
+    "curated, called, expected",
+    [
+        ("G12C", "G12C", True),
+        ("G12C", "G12D", False),
+        ("R306*", "R306*", True),
+        ("K267Rfs*9", "K267Rfs*9", True),
+        ("D74fs*21", "D74Gfs*21", True),
+        ("D74fs*21", "D74G", False),
+        ("S45del", "S45del", True),
+        ("S45del", "S46del", False),
+        ("D600_L601insHV", "D600_L601insHVDFREYEYD", True),
+        ("Q214*", "", False),
+        ("?", "Q214*", False),
+    ],
+)
+def test_protein_changes_match(curated: str, called: str, expected: bool) -> None:
+    assert protein_changes_match(curated, called) is expected
 
 
 def test_parse_entry_reads_names_variants_and_problems() -> None:
@@ -95,11 +117,23 @@ def test_parse_entry_reads_names_variants_and_problems() -> None:
     assert entry.variants[1].zygosity == "Unspecified"
 
 
-def test_is_called_matches_on_gene_and_first_residue() -> None:
+def test_is_called_matches_on_gene_and_protein_change() -> None:
     variant = _known("p.Lys267Argfs*9 (c.800delA)")
     assert is_called(variant, [_record("PTEN", "K267Rfs*9")])
     assert not is_called(variant, [_record("PTEN", "L265fs")])
+    assert not is_called(variant, [_record("PTEN")])
     assert not is_called(variant, [_record("TP53", "K267Rfs*9")])
+
+
+def test_is_called_distinguishes_substitutions_at_one_residue() -> None:
+    variant = _known("p.Gly12Cys (c.34G>T)", gene="KRAS")
+    assert is_called(variant, [_record("KRAS", "G12C")])
+    assert not is_called(variant, [_record("KRAS", "G12D")])
+
+
+def test_is_called_accepts_an_alternative_description() -> None:
+    variant = _known("p.Leu450Ter (c.1349delT) (p.Leu450fs) (c.1344delT)", gene="PPM1D")
+    assert is_called(variant, [_record("PPM1D", "L450Ffs*2")])
 
 
 def test_is_called_matches_any_record_in_the_gene_without_a_protein_change() -> None:
