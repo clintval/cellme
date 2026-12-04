@@ -64,7 +64,7 @@ def _ccle_rrid(sample_id: str, session: requests.Session) -> str | None:
     try:
         path = fetch_release_file(DEPMAP_24Q4, DEPMAP_24Q4.models, session=session)
     except (SourceUnavailableError, ValueError) as error:
-        logger.info(f"Cannot map {sample_id} to Cellosaurus through DepMap: {error}")
+        logger.info(f"Cannot map {sample_id!r} to Cellosaurus through DepMap: {error}")
         return None
     return next((model.rrid for model in read_models(path) if model.ccle_name == sample_id), None)
 
@@ -98,7 +98,9 @@ def _check_cellosaurus(
         client = CellosaurusClient(session=session)
         rrid = rrid or client.find_rrid(context.cell_line)
         if rrid is None:
-            logger.info(f"Skipping the Cellosaurus check: no single entry for {context.cell_line}")
+            logger.info(
+                f"Skipping the Cellosaurus check: no single entry for {context.cell_line!r}"
+            )
             return
         entry = client.entry(rrid)
     except (requests.RequestException, CellosaurusUnavailableError, KeyError, ValueError) as error:

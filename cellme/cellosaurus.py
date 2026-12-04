@@ -353,7 +353,9 @@ def check_known_variants(
         The curated mutations the track has no call for.
     """
     for problem in entry.problems:
-        logger.warning(f"Cellosaurus flags {cell_line} ({entry.rrid}) as problematic: {problem}")
+        logger.warning(
+            f"Cellosaurus flags {cell_line!r} ({entry.rrid!r}) as problematic: {problem}"
+        )
     mutations = [
         variant
         for variant in entry.variants
@@ -362,20 +364,21 @@ def check_known_variants(
     missing = [variant for variant in mutations if not is_called(variant, records)]
     for variant in missing:
         logger.warning(
-            f"Cellosaurus reports {variant.label} in {cell_line} ({entry.rrid}), "
-            f"but {source} has no matching call"
+            f"Cellosaurus reports {variant.label!r} in {cell_line!r} ({entry.rrid!r}), "
+            f"but {source!r} has no matching call"
         )
     unrepresentable = [variant for variant in entry.variants if not variant.representable]
     if unrepresentable:
-        labels = "; ".join(variant.label for variant in unrepresentable)
+        labels = ", ".join(repr(variant.label) for variant in unrepresentable)
         logger.info(f"Cellosaurus also reports variants a VCF of small variants omits: {labels}")
     if not mutations:
-        logger.info(f"Cellosaurus reports no mutations for {cell_line} ({entry.rrid})")
+        logger.info(f"Cellosaurus reports no mutations for {cell_line!r} ({entry.rrid!r})")
         return missing
     called = len(mutations) - len(missing)
     noun = "mutation" if len(mutations) == 1 else "mutations"
+    verb = "has" if called == 1 else "have"
     logger.info(
-        f"Cellosaurus reports {len(mutations)} {noun} for {cell_line} ({entry.rrid}); "
-        f"{called} of {len(mutations)} ({called / len(mutations):.1%}) have a matching call"
+        f"Cellosaurus reports {len(mutations)} {noun} for {cell_line!r} ({entry.rrid!r}); "
+        f"{called} of {len(mutations)} ({called / len(mutations):.1%}) {verb} a matching call"
     )
     return missing

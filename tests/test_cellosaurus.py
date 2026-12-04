@@ -156,13 +156,13 @@ def test_check_known_variants_warns_on_missing_calls_and_problems(
     assert [variant.genes for variant in missing] == [("FLT3",)]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings == [
-        "Cellosaurus flags MV4-11 (CVCL_0064) as problematic: Misidentified.",
-        "Cellosaurus reports FLT3 Internal tandem duplication (FLT3-ITD) in MV4-11 (CVCL_0064), "
-        "but DepMap has no matching call",
+        "Cellosaurus flags 'MV4-11' ('CVCL_0064') as problematic: Misidentified.",
+        "Cellosaurus reports 'FLT3 Internal tandem duplication (FLT3-ITD)' in 'MV4-11' "
+        "('CVCL_0064'), but 'DepMap' has no matching call",
     ]
     assert "KMT2A-AFF1, MLL-AFF1, ALL-1/AF4 (gene fusion)" in caplog.text
     assert (
-        "reports 2 mutations for MV4-11 (CVCL_0064); 1 of 2 (50.0%) have a matching call"
+        "reports 2 mutations for 'MV4-11' ('CVCL_0064'); 1 of 2 (50.0%) has a matching call"
         in caplog.text
     )
 
@@ -173,7 +173,7 @@ def test_check_known_variants_summarizes_a_line_without_mutations(
     entry = _parse_entry(_payload("CVCL_0064", FUSION, TP53_WILD_TYPE))
     with caplog.at_level(logging.INFO, logger="cellme"):
         assert check_known_variants(entry, [], cell_line="MV4-11", source="DepMap") == []
-    assert "Cellosaurus reports no mutations for MV4-11 (CVCL_0064)" in caplog.text
+    assert "Cellosaurus reports no mutations for 'MV4-11' ('CVCL_0064')" in caplog.text
 
 
 class _FakeResponse:

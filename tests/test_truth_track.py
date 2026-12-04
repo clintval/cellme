@@ -71,7 +71,7 @@ def test_check_cellosaurus_skips_a_line_it_cannot_find(
     with caplog.at_level(logging.INFO, logger="cellme"):
         truth_track._check_cellosaurus([], CONTEXT, None, requests.Session())
     assert checked == []
-    assert "no single entry for MOLT4" in caplog.text
+    assert "no single entry for 'MOLT4'" in caplog.text
 
 
 @pytest.mark.parametrize(
