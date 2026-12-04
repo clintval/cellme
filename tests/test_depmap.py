@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import requests
 
 from cellme.cbioportal import AmbiguousCellLineError
 from cellme.cbioportal import CellLineNotFoundError
@@ -17,6 +18,7 @@ from cellme.depmap import mutation_from_row
 from cellme.depmap import read_models
 from cellme.depmap import read_mutations
 from cellme.depmap import resolve_model
+from cellme.sources import SourceUnavailableError
 
 MV411 = DepMapModel(
     model_id="ACH-000045",
@@ -272,3 +274,17 @@ def test_fetch_release_file_discards_a_corrupt_download(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Checksum mismatch"):
         fetch_release_file(release, release.models, session=session, directory=tmp_path)  # type: ignore[arg-type]
     assert list((tmp_path / "99q9").iterdir()) == []
+
+
+class _OfflineSession:
+    """Fail every request as if the network were down."""
+
+    def get(self, _url: str, **_kwargs: object) -> None:
+        """Raise a connection error."""
+        raise requests.ConnectionError("offline")
+
+
+def test_fetch_release_file_reports_offline_without_a_cached_copy(tmp_path: Path) -> None:
+    release = _release(b"payload")
+    with pytest.raises(SourceUnavailableError, match="not cached yet"):
+        fetch_release_file(release, release.models, session=_OfflineSession(), directory=tmp_path)  # type: ignore[arg-type]

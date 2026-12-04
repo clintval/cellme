@@ -59,6 +59,19 @@ The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` ar
 Queries are matched case-insensitively, ignoring punctuation, so `MV4-11`, `MV-4-11`, and `mv411` all resolve to the same cell line.
 The DepMap source also accepts a DepMap model ID (`ACH-000045`), a Cellosaurus RRID (`CVCL_0064`), or a full CCLE name such as `MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE`.
 
+## Caching and Offline Use
+
+cellme caches everything it downloads under `$XDG_CACHE_HOME/cellme` (`~/.cache/cellme` when the variable is unset), so a cell line built once can be rebuilt offline.
+
+| Source        | Cached                                                     | Refreshed                                                       |
+| ------------- | ---------------------------------------------------------- | --------------------------------------------------------------- |
+| `ccle_2019`   | The study's sample list and each queried cell line's calls | When cBioPortal reports a new import date for the study          |
+| `depmap_24q4` | The release's model and mutation tables                    | Never, since each release is pinned by its file checksums        |
+
+On every `ccle_2019` run cellme asks cBioPortal for the study's import date, a request of a few hundred bytes, and clears that study's cache if the date has changed.
+When cBioPortal cannot be reached, cellme logs a warning and uses the cache as is.
+Liftover chain files are cached separately by the [liftover](https://github.com/jeremymcrae/liftover) package.
+
 ## VCF INFO Fields
 
 Every record is annotated with compact, self-describing INFO fields.

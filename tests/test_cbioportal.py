@@ -1,8 +1,12 @@
+from pathlib import Path
+
 import pytest
+import requests
 from pytest import MonkeyPatch
 
 from cellme.cbioportal import AmbiguousCellLineError
 from cellme.cbioportal import CellLineNotFoundError
+from cellme.cbioportal import StudyCache
 from cellme.cbioportal import cell_line_name
 from cellme.cbioportal import fetch_mutations
 from cellme.cbioportal import fetch_sample_ids
@@ -10,6 +14,7 @@ from cellme.cbioportal import humanize_cell_line
 from cellme.cbioportal import normalize_cell_line
 from cellme.cbioportal import resolve_sample
 from cellme.cbioportal import suggest_cell_lines
+from cellme.sources import SourceUnavailableError
 
 SAMPLES = [
     "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
@@ -150,3 +155,77 @@ def test_fetch_mutations_maps_numeric_sex_chromosomes(monkeypatch: MonkeyPatch) 
     mutations = fetch_mutations("ccle_broad_2019", "SAMPLE")
     assert mutations[0].chromosome == "X"
     assert mutations[1].chromosome == "Y"
+
+
+class _FakeCbioportal:
+    """Serve a canned study over the cBioPortal endpoints, or fail as if offline."""
+
+    def __init__(self, import_date: str = "2026-01-05 21:05:38") -> None:
+        self.import_date = import_date
+        self.offline = False
+        self.calls: list[str] = []
+
+    def _check(self, url: str) -> None:
+        self.calls.append(url.rsplit("/api", 1)[-1])
+        if self.offline:
+            raise requests.ConnectionError("offline")
+
+    def get(self, url: str, **_kwargs: object) -> _FakeResponse:
+        """Answer the study metadata and sample list endpoints."""
+        self._check(url)
+        if url.endswith("/samples"):
+            return _FakeResponse([{"sampleId": "MOLT4_X"}])
+        return _FakeResponse({"studyId": "ccle_broad_2019", "importDate": self.import_date})
+
+    def post(self, url: str, **_kwargs: object) -> _FakeResponse:
+        """Answer the mutation fetch endpoint."""
+        self._check(url)
+        return _FakeResponse([PTEN_RECORD])
+
+
+def _open(portal: _FakeCbioportal, directory: Path) -> StudyCache:
+    return StudyCache("ccle_broad_2019", session=portal, directory=directory)  # type: ignore[arg-type]
+
+
+def test_study_cache_fetches_once_then_serves_from_disk(tmp_path: Path) -> None:
+    portal = _FakeCbioportal()
+    for _ in range(2):
+        cache = _open(portal, tmp_path)
+        assert cache.sample_ids() == ["MOLT4_X"]
+        assert [mutation.gene for mutation in cache.mutations("MOLT4_X")] == ["PTEN"]
+    assert portal.calls == [
+        "/studies/ccle_broad_2019",
+        "/studies/ccle_broad_2019/samples",
+        "/molecular-profiles/ccle_broad_2019_mutations/mutations/fetch",
+        "/studies/ccle_broad_2019",
+    ]
+
+
+def test_study_cache_works_offline_after_first_use(tmp_path: Path) -> None:
+    portal = _FakeCbioportal()
+    _open(portal, tmp_path).mutations("MOLT4_X")
+    _open(portal, tmp_path).sample_ids()
+    portal.offline = True
+    cache = _open(portal, tmp_path)
+    assert cache.online is False
+    assert cache.sample_ids() == ["MOLT4_X"]
+    assert [mutation.gene for mutation in cache.mutations("MOLT4_X")] == ["PTEN"]
+
+
+def test_study_cache_offline_without_a_cached_copy_raises(tmp_path: Path) -> None:
+    portal = _FakeCbioportal()
+    portal.offline = True
+    with pytest.raises(SourceUnavailableError, match="mutations of JURKAT_Y"):
+        _open(portal, tmp_path).mutations("JURKAT_Y")
+
+
+def test_study_cache_is_cleared_when_the_study_is_reimported(tmp_path: Path) -> None:
+    portal = _FakeCbioportal()
+    _open(portal, tmp_path).mutations("MOLT4_X")
+    portal.import_date = "2027-02-01 00:00:00"
+    portal.calls.clear()
+    _open(portal, tmp_path).mutations("MOLT4_X")
+    assert portal.calls == [
+        "/studies/ccle_broad_2019",
+        "/molecular-profiles/ccle_broad_2019_mutations/mutations/fetch",
+    ]

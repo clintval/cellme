@@ -1,13 +1,23 @@
 """Client for the cBioPortal REST API and its CCLE mutation study."""
 
+import logging
 import re
+import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import requests
 from rapidfuzz import fuzz
 from rapidfuzz import process
+
+from cellme.cache import cache_root
+from cellme.cache import read_json
+from cellme.cache import write_json
+from cellme.sources import SourceUnavailableError
+
+logger = logging.getLogger("cellme")
 
 CBIOPORTAL_API: str = "https://www.cbioportal.org/api"
 """Base URL of the public cBioPortal REST API."""
@@ -17,6 +27,9 @@ DEFAULT_STUDY: str = "ccle_broad_2019"
 
 _REQUEST_TIMEOUT: float = 60.0
 """Seconds to wait on any single cBioPortal request before giving up."""
+
+_VERSION_TIMEOUT: float = 10.0
+"""Seconds to wait on the study version check before treating cBioPortal as unreachable."""
 
 _MISSING_VALUES: frozenset[str] = frozenset({"", ".", "NA", "N/A", "NULL"})
 """String placeholders that cBioPortal uses to mean a value is absent."""
@@ -301,6 +314,29 @@ def fetch_sample_ids(
     return [str(sample["sampleId"]) for sample in response.json()]
 
 
+def fetch_study_version(
+    study: str,
+    *,
+    session: requests.Session | None = None,
+    base_url: str = CBIOPORTAL_API,
+) -> str:
+    """
+    Fetch the date a cBioPortal study was last imported, which changes when its data does.
+
+    Args:
+        study: The cBioPortal study identifier.
+        session: An optional requests session to reuse a connection.
+        base_url: The base URL of the cBioPortal API.
+
+    Returns:
+        The study's import timestamp, e.g. ``2026-01-05 21:05:38``.
+    """
+    http = session or requests
+    response = http.get(f"{base_url}/studies/{study}", timeout=_VERSION_TIMEOUT)
+    response.raise_for_status()
+    return str(response.json()["importDate"])
+
+
 def fetch_mutations(
     study: str,
     sample_id: str,
@@ -320,6 +356,29 @@ def fetch_mutations(
     Returns:
         The parsed mutations for the sample.
     """
+    records = fetch_mutation_records(study, sample_id, session=session, base_url=base_url)
+    return [_mutation_from_record(record) for record in records]
+
+
+def fetch_mutation_records(
+    study: str,
+    sample_id: str,
+    *,
+    session: requests.Session | None = None,
+    base_url: str = CBIOPORTAL_API,
+) -> list[dict[str, Any]]:
+    """
+    Fetch the raw mutation records for a single sample from a study's mutation profile.
+
+    Args:
+        study: The cBioPortal study identifier.
+        sample_id: The sample identifier to fetch mutations for.
+        session: An optional requests session to reuse a connection.
+        base_url: The base URL of the cBioPortal API.
+
+    Returns:
+        The decoded JSON mutation records for the sample.
+    """
     http = session or requests
     profile = f"{study}_mutations"
     url = f"{base_url}/molecular-profiles/{profile}/mutations/fetch"
@@ -330,4 +389,105 @@ def fetch_mutations(
         timeout=_REQUEST_TIMEOUT,
     )
     response.raise_for_status()
-    return [_mutation_from_record(record) for record in response.json()]
+    records: list[dict[str, Any]] = response.json()
+    return records
+
+
+class StudyCache:
+    """
+    A local copy of one cBioPortal study's sample list and per-sample mutations.
+
+    On creation the study's import date is fetched and compared to the one the
+    cache was filled from; a re-imported study has its cache cleared, so stale
+    calls are never served. When cBioPortal cannot be reached the cache is used
+    as is, so a cell line that was built once can be rebuilt offline.
+    """
+
+    def __init__(
+        self,
+        study: str,
+        *,
+        session: requests.Session | None = None,
+        directory: Path | None = None,
+        base_url: str = CBIOPORTAL_API,
+    ) -> None:
+        """
+        Open the cache for a study and bring it in line with cBioPortal when reachable.
+
+        Args:
+            study: The cBioPortal study identifier.
+            session: An optional requests session to reuse a connection.
+            directory: The cache root, defaulting to ``cbioportal`` under
+                :func:`cellme.cache.cache_root`.
+            base_url: The base URL of the cBioPortal API.
+        """
+        self.study = study
+        self.session = session
+        self.base_url = base_url
+        self.root = (directory or cache_root() / "cbioportal") / study
+        self.online = self._sync()
+
+    def _sync(self) -> bool:
+        """Clear the cache when the study was re-imported, returning whether cBioPortal is up."""
+        try:
+            version = fetch_study_version(self.study, session=self.session, base_url=self.base_url)
+        except (requests.ConnectionError, requests.Timeout):
+            logger.warning(f"cBioPortal is unreachable; using the cached copy of {self.study}")
+            return False
+        stored = read_json(self.root / "version.json")
+        if stored != {"importDate": version}:
+            if stored is not None:
+                logger.info(f"{self.study} was re-imported on {version}; refreshing its cache")
+            shutil.rmtree(self.root, ignore_errors=True)
+            write_json(self.root / "version.json", {"importDate": version})
+        return True
+
+    def _require_online(self, what: str) -> None:
+        """Raise when cBioPortal is unreachable and the data needed is not cached."""
+        if not self.online:
+            raise SourceUnavailableError(
+                f"cBioPortal is unreachable and nothing is cached yet for {what} in {self.study}."
+            )
+
+    def sample_ids(self) -> list[str]:
+        """
+        Return every sample identifier in the study, fetching them on first use.
+
+        Returns:
+            The sample identifiers reported by the study.
+
+        Raises:
+            SourceUnavailableError: When cBioPortal is unreachable and the sample
+                list is not cached.
+        """
+        path = self.root / "samples.json"
+        cached = read_json(path)
+        if cached is None:
+            self._require_online("the sample list")
+            cached = fetch_sample_ids(self.study, session=self.session, base_url=self.base_url)
+            write_json(path, cached)
+        return [str(sample_id) for sample_id in cached]
+
+    def mutations(self, sample_id: str) -> list[Mutation]:
+        """
+        Return all mutations for one sample, fetching them on first use.
+
+        Args:
+            sample_id: The sample identifier to read mutations for.
+
+        Returns:
+            The parsed mutations for the sample.
+
+        Raises:
+            SourceUnavailableError: When cBioPortal is unreachable and the
+                sample's mutations are not cached.
+        """
+        path = self.root / "mutations" / f"{sample_id}.json"
+        records = read_json(path)
+        if records is None:
+            self._require_online(f"the mutations of {sample_id}")
+            records = fetch_mutation_records(
+                self.study, sample_id, session=self.session, base_url=self.base_url
+            )
+            write_json(path, records)
+        return [_mutation_from_record(record) for record in records]

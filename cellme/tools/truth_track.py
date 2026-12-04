@@ -10,9 +10,8 @@ from cellme.builds import ContigStyle
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import DEFAULT_STUDY
 from cellme.cbioportal import Mutation
+from cellme.cbioportal import StudyCache
 from cellme.cbioportal import cell_line_name
-from cellme.cbioportal import fetch_mutations
-from cellme.cbioportal import fetch_sample_ids
 from cellme.cbioportal import resolve_sample
 from cellme.depmap import DEPMAP_24Q4
 from cellme.depmap import DepMapRelease
@@ -40,11 +39,11 @@ _DEPMAP_RELEASES: dict[Source, DepMapRelease] = {Source.depmap_24q4: DEPMAP_24Q4
 def _load_cbioportal(
     query: str, study: str, build: GenomeBuild, session: requests.Session
 ) -> tuple[TrackContext, list[Mutation]]:
-    """Resolve a query to a CCLE sample on cBioPortal and fetch its mutations."""
-    sample_ids = fetch_sample_ids(study, session=session)
-    sample_id = resolve_sample(query, sample_ids)
+    """Resolve a query to a CCLE sample on cBioPortal and read its mutations through the cache."""
+    cache = StudyCache(study, session=session)
+    sample_id = resolve_sample(query, cache.sample_ids())
     logger.info(f"Resolved {query!r} to CCLE sample {sample_id}")
-    mutations = fetch_mutations(study, sample_id, session=session)
+    mutations = cache.mutations(sample_id)
     context = TrackContext(
         cell_line=cell_line_name(sample_id),
         sample_id=sample_id,
@@ -101,6 +100,10 @@ def truth_track(
     ``ccle_broad_2019`` on cBioPortal, on hg19 (GRCh37). DepMap's newer calls
     recover longer indels, such as FLT3 internal tandem duplications, that the
     2019 study misses.
+
+    Every source is cached under ``$XDG_CACHE_HOME/cellme``, so a cell line that
+    was built once can be rebuilt offline. The cBioPortal cache is cleared
+    whenever cBioPortal reports that the study was re-imported.
 
     When the target build differs from the source build every coordinate is
     lifted with a UCSC chain file, reverse-complementing the alleles of any

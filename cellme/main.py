@@ -7,6 +7,7 @@ import defopt
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import CellLineError
 from cellme.sources import SourceOptionError
+from cellme.sources import SourceUnavailableError
 from cellme.tools.truth_track import truth_track
 from cellme.vcf import TruthTrackError
 
@@ -33,7 +34,7 @@ def run() -> None:
         # Parse --build through GenomeBuild so its hidden GRCh aliases are accepted
         # while the help text still advertises only the canonical hg38 / hg19 keys.
         defopt.run(command, argv=sys.argv[1:], version=True, parsers={GenomeBuild: GenomeBuild})
-    except (CellLineError, SourceOptionError) as error:
+    except (CellLineError, SourceOptionError, SourceUnavailableError) as error:
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     except TruthTrackError as error:

@@ -3,7 +3,6 @@
 import csv
 import hashlib
 import logging
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,11 +11,13 @@ import requests
 from rapidfuzz import fuzz
 from rapidfuzz import process
 
+from cellme.cache import cache_root
 from cellme.cbioportal import AmbiguousCellLineError
 from cellme.cbioportal import CellLineError
 from cellme.cbioportal import CellLineNotFoundError
 from cellme.cbioportal import Mutation
 from cellme.cbioportal import normalize_cell_line
+from cellme.sources import SourceUnavailableError
 
 logger = logging.getLogger("cellme")
 
@@ -144,10 +145,9 @@ def cache_directory() -> Path:
     Return the directory DepMap release files are cached in.
 
     Returns:
-        ``$XDG_CACHE_HOME/cellme/depmap``, defaulting to ``~/.cache/cellme/depmap``.
+        The ``depmap`` directory under :func:`cellme.cache.cache_root`.
     """
-    root = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(root) / "cellme" / "depmap"
+    return cache_root() / "depmap"
 
 
 def fetch_release_file(
@@ -174,6 +174,8 @@ def fetch_release_file(
         The path of the verified local copy.
 
     Raises:
+        SourceUnavailableError: When figshare cannot be reached and the file is
+            not cached.
         ValueError: When the downloaded bytes do not match the pinned MD5.
     """
     destination = (directory or cache_directory()) / release.name.lower() / file.name
@@ -184,12 +186,18 @@ def fetch_release_file(
     logger.info(f"Downloading {release.label} {file.name} to {destination}")
     http = session or requests
     digest = hashlib.md5()
-    with http.get(file.url, stream=True, timeout=_REQUEST_TIMEOUT) as response:
-        response.raise_for_status()
-        with partial.open("wb") as handle:
-            for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
-                digest.update(chunk)
-                handle.write(chunk)
+    try:
+        with http.get(file.url, stream=True, timeout=_REQUEST_TIMEOUT) as response:
+            response.raise_for_status()
+            with partial.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+                    digest.update(chunk)
+                    handle.write(chunk)
+    except (requests.ConnectionError, requests.Timeout) as error:
+        partial.unlink(missing_ok=True)
+        raise SourceUnavailableError(
+            f"Cannot download {release.label} {file.name} and it is not cached yet: {error}"
+        ) from error
     if digest.hexdigest() != file.md5:
         partial.unlink()
         raise ValueError(
