@@ -369,8 +369,13 @@ def check_known_variants(
     if unrepresentable:
         labels = "; ".join(variant.label for variant in unrepresentable)
         logger.info(f"Cellosaurus also reports variants a VCF of small variants omits: {labels}")
+    if not mutations:
+        logger.info(f"Cellosaurus reports no mutations for {cell_line} ({entry.rrid})")
+        return missing
+    called = len(mutations) - len(missing)
+    noun = "mutation" if len(mutations) == 1 else "mutations"
     logger.info(
-        f"Cellosaurus reports {len(mutations)} mutations for {cell_line} ({entry.rrid}); "
-        f"{len(mutations) - len(missing)} have a matching call"
+        f"Cellosaurus reports {len(mutations)} {noun} for {cell_line} ({entry.rrid}); "
+        f"{called} of {len(mutations)} ({called / len(mutations):.1%}) have a matching call"
     )
     return missing
