@@ -117,6 +117,8 @@ def test_cli_writes_chr_prefixed_contigs_by_default(
         [
             "cellme",
             "MOLT4",
+            "--source",
+            "ccle_2019",
             "--build",
             "hg19",
             "--reference",
@@ -143,6 +145,8 @@ def test_cli_ensembl_contig_style_writes_unprefixed_contigs(
         [
             "cellme",
             "MOLT4",
+            "--source",
+            "ccle_2019",
             "--build",
             "hg19",
             "--reference",
@@ -171,6 +175,8 @@ def test_cli_aborts_on_reference_mismatch_by_default(
         [
             "cellme",
             "MOLT4",
+            "--source",
+            "ccle_2019",
             "--build",
             "hg19",
             "--reference",
@@ -198,6 +204,8 @@ def test_cli_skips_reference_mismatch_with_flag(monkeypatch: MonkeyPatch, tmp_pa
         [
             "cellme",
             "MOLT4",
+            "--source",
+            "ccle_2019",
             "--build",
             "hg19",
             "--reference",
@@ -224,6 +232,8 @@ def test_cli_writes_records_when_reference_matches(
         [
             "cellme",
             "MOLT4",
+            "--source",
+            "ccle_2019",
             "--build",
             "hg19",
             "--reference",
@@ -307,3 +317,13 @@ def test_cli_rejects_study_with_a_depmap_source(
         main.run()
     assert exc_info.value.code == 1
     assert "--study only applies to --source ccle_2019" in capsys.readouterr().err
+
+
+def test_cli_defaults_to_the_depmap_source(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    """Without --source the DepMap release is read rather than cBioPortal."""
+    _patch_depmap(monkeypatch, _snv_on_contig_17("A"))
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr("sys.argv", ["cellme", "MV4-11", "--output", str(output)])
+    main.run()
+    with pysam.VariantFile(str(output)) as vcf:
+        assert "##cellme_sourceStudy=DepMap Public 24Q4" in str(vcf.header)

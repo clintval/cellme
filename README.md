@@ -17,10 +17,10 @@ Convert a human cell line identifier into a truth-track VCF of its known mutatio
 cellme builds a truth/known VCF for a cell line by resolving a name such as `MOLT-4` to a sample in a mutation source, reading that sample's somatic mutations, and writing them as a sorted VCF.
 Choose the mutation source with `--source`:
 
-| Source                | Mutations                                                                                                           | Native build    |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------- |
-| `ccle_2019` (default) | The [Cancer Cell Line Encyclopedia](https://sites.broadinstitute.org/ccle/) study `ccle_broad_2019`, fetched from the [cBioPortal](https://www.cbioportal.org/) REST API. | hg19 (GRCh37)   |
-| `depmap_24q4`         | The [DepMap](https://depmap.org/) Public 24Q4 model-level somatic mutation calls, downloaded from [figshare](https://doi.org/10.25452/figshare.plus.27993248.v1). | hg38 (GRCh38)   |
+| Source                  | Mutations                                                                                                           | Native build    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `depmap_24q4` (default) | The [DepMap](https://depmap.org/) Public 24Q4 model-level somatic mutation calls, downloaded from [figshare](https://doi.org/10.25452/figshare.plus.27993248.v1). | hg38 (GRCh38)   |
+| `ccle_2019`             | The [Cancer Cell Line Encyclopedia](https://sites.broadinstitute.org/ccle/) study `ccle_broad_2019`, fetched from the [cBioPortal](https://www.cbioportal.org/) REST API. | hg19 (GRCh37)   |
 
 Coordinates are lifted to the requested `--build` (hg38 by default) when it differs from the source's native build.
 
@@ -38,16 +38,16 @@ pip install cellme
 
 ## Usage
 
-Write an hg38 truth track for the cell line MOLT-4 to a file:
+Write an hg38 truth track for the cell line MV4-11 to a file:
 
 ```console
-cellme "MOLT-4" --build hg38 --reference /ref/hg38.fa --output MOLT-4.hg38.vcf.gz
+cellme "MV4-11" --build hg38 --reference /ref/hg38.fa --output MV4-11.hg38.vcf.gz
 ```
 
-Write an hg38 truth track for the cell line MV4-11 from DepMap:
+Write an hg19 truth track for the cell line MOLT-4 from the 2019 CCLE study instead:
 
 ```console
-cellme "MV4-11" --source depmap_24q4 --reference /ref/hg38.fa --output MV4-11.hg38.vcf.gz
+cellme "MOLT-4" --source ccle_2019 --build hg19 --reference /ref/hg19.fa --output MOLT-4.hg19.vcf.gz
 ```
 
 > [!IMPORTANT]
@@ -56,8 +56,8 @@ cellme "MV4-11" --source depmap_24q4 --reference /ref/hg38.fa --output MV4-11.hg
 > Without it, an indel keeps the anchor base its source reported when no liftover was needed (`ANCHOR=source`), and otherwise falls back to a placeholder `N` (`ANCHOR=placeholder`).
 
 The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` are accepted as aliases).
-The query is matched case-insensitively on the leading cell line token, so `MOLT-4`, `MOLT4`, and the full `MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE` sample ID all resolve to the same sample.
-The DepMap source also accepts a DepMap model ID (`ACH-000045`) or a Cellosaurus RRID (`CVCL_0064`).
+Queries are matched case-insensitively, ignoring punctuation, so `MV4-11`, `MV-4-11`, and `mv411` all resolve to the same cell line.
+The DepMap source also accepts a DepMap model ID (`ACH-000045`), a Cellosaurus RRID (`CVCL_0064`), or a full CCLE name such as `MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE`.
 
 ## VCF INFO Fields
 

@@ -13,12 +13,13 @@ class Source(StrEnum):
     """
     A somatic mutation source for a cell line truth track.
 
-    ``ccle_2019`` is the frozen Cancer Cell Line Encyclopedia study
-    ``ccle_broad_2019``, fetched per cell line from the cBioPortal REST API on
-    GRCh37. ``depmap_24q4`` is the DepMap Public 24Q4 release of model-level
-    somatic mutation calls on GRCh38, downloaded once from its figshare mirror
-    and cached locally. DepMap's newer calls recover longer indels that the 2019
-    study misses, such as the FLT3 internal tandem duplication in MV4-11.
+    ``depmap_24q4``, the default, is the DepMap Public 24Q4 release of
+    model-level somatic mutation calls on GRCh38, downloaded once from its
+    figshare mirror and cached locally. ``ccle_2019`` is the 2019 Cancer Cell
+    Line Encyclopedia study ``ccle_broad_2019``, fetched per cell line from the
+    cBioPortal REST API on GRCh37. DepMap's newer calls recover longer indels
+    that the 2019 study misses, such as the FLT3 internal tandem duplication in
+    MV4-11.
     """
 
     ccle_2019 = "ccle_2019"

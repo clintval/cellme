@@ -79,7 +79,7 @@ def _load_depmap(
 def truth_track(
     query: str,
     *,
-    source: Source = Source.ccle_2019,
+    source: Source = Source.depmap_24q4,
     build: GenomeBuild = GenomeBuild.hg38,
     contig_style: ContigStyle = ContigStyle.ucsc,
     reference: Path | None = None,
@@ -93,13 +93,14 @@ def truth_track(
 
     The query is resolved to a cell line in the chosen mutation source, its
     somatic mutations are read, and each is written as a VCF record on the
-    requested genome build. With the default ``ccle_2019`` source the mutations
-    come from the Cancer Cell Line Encyclopedia study ``ccle_broad_2019`` on
-    cBioPortal, on hg19 (GRCh37). With ``depmap_24q4`` they come from the DepMap
-    Public 24Q4 release on hg38 (GRCh38), whose release files are downloaded once
-    and cached under ``$XDG_CACHE_HOME/cellme/depmap`` (``~/.cache/cellme/depmap``
-    by default). DepMap's newer calls recover longer indels, such as FLT3 internal
-    tandem duplications, that the 2019 study misses.
+    requested genome build. With the default ``depmap_24q4`` source the mutations
+    come from the DepMap Public 24Q4 release on hg38 (GRCh38), whose release files
+    (about 340 MB) are downloaded on first use and cached under
+    ``$XDG_CACHE_HOME/cellme/depmap`` (``~/.cache/cellme/depmap`` by default).
+    With ``ccle_2019`` they come from the Cancer Cell Line Encyclopedia study
+    ``ccle_broad_2019`` on cBioPortal, on hg19 (GRCh37). DepMap's newer calls
+    recover longer indels, such as FLT3 internal tandem duplications, that the
+    2019 study misses.
 
     When the target build differs from the source build every coordinate is
     lifted with a UCSC chain file, reverse-complementing the alleles of any
@@ -126,8 +127,8 @@ def truth_track(
         query: Cell line identifier, e.g. MOLT-4, MOLT4, or a full CCLE sample id.
             The DepMap sources also accept a DepMap model id (ACH-000045) or a
             Cellosaurus RRID (CVCL_0064).
-        source: Mutation source: ccle_2019 for the 2019 CCLE study on cBioPortal,
-            or depmap_24q4 for the DepMap Public 24Q4 release.
+        source: Mutation source: depmap_24q4 for the DepMap Public 24Q4 release
+            (the default), or ccle_2019 for the 2019 CCLE study on cBioPortal.
         build: Target genome build for the emitted VCF: hg38 or hg19 (the aliases
             GRCh38 and GRCh37 are also accepted).
         contig_style: Naming convention for the emitted contig header lines and
