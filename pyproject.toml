@@ -17,6 +17,8 @@ dependencies    = [
     "pysam>=0.23",
     "rapidfuzz>=3.14.5",
     "requests>=2.32",
+    "rich>=15.0",
+    "rich-argparse>=1.8",
 ]
 classifiers     = [
     "Development Status :: 3 - Alpha",
