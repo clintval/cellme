@@ -19,7 +19,7 @@ dependencies    = [
     "requests>=2.32",
     "rich>=15.0",
     "rich-argparse>=1.8",
-    "typeline>=3.3",
+    "typeline>=3.3,<4",
 ]
 classifiers     = [
     "Development Status :: 3 - Alpha",

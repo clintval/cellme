@@ -106,7 +106,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.32" },
     { name = "rich", specifier = ">=15.0" },
     { name = "rich-argparse", specifier = ">=1.8" },
-    { name = "typeline", specifier = ">=3.3" },
+    { name = "typeline", specifier = ">=3.3,<4" },
 ]
 
 [package.metadata.requires-dev]
