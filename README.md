@@ -54,7 +54,7 @@ cellme "MOLT-4" --source ccle_2019 --build hg19 --reference /ref/hg19.fa --outpu
 > [!IMPORTANT]
 > Always pass `--reference` with a FASTA for the build you target, as shown above.
 > It ensures the correct anchor bases are set for insertions and deletions and checks every REF allele.
-> Without it, an indel keeps the anchor base its source reported when no liftover was needed (`ANCHOR=source`), and otherwise falls back to a placeholder `N` (`ANCHOR=placeholder`).
+> Without it, an indel keeps the anchor base its source reported when no liftover was needed (`ANCHOR=source`), and otherwise falls back to a placeholder `N` (`ANCHOR=placeholder`), as every copy-number record does.
 
 The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` are accepted as aliases).
 Queries are matched case-insensitively, ignoring punctuation, so `MV4-11`, `MV-4-11`, and `mv411` all resolve to the same cell line.
@@ -62,7 +62,7 @@ The DepMap source also accepts a DepMap model ID (`ACH-000045`), a Cellosaurus R
 
 ## Copy Number
 
-With the `depmap_24q4` source, each copy-number alteration is a record with a symbolic allele that spans from `POS` to `END`, next to the mutations it covers.
+With the `depmap_24q4` source, each copy-number alteration is a record with a symbolic allele that covers the bases after `POS` through `END`, next to the mutations it covers.
 MV4-11 has two copies of one chromosome 13 haplotype and none of the other, which is why its FLT3 internal tandem duplication is homozygous:
 
 ```console
@@ -72,8 +72,9 @@ MV4-11 has two copies of one chromosome 13 haplotype and none of the other, whic
 ```
 
 Gains and losses are called against the cell line's own baseline, its ploidy rounded to a whole copy, and not against two copies.
-The ploidy and each segment are rounded with halves rounded up, so 2.5 copies is 3.
+The ploidy and each segment are rounded to two decimals, as they are written, and then to a whole copy with halves rounded up, so 2.5 copies is 3.
 A segment at three copies is therefore a loss in the tetraploid line MOLT-4 and a gain in a diploid line.
+A line whose ploidy rounds above two, such as KU812 at 2.59, has its two-copy segments written as `<DEL>`, so compare the records with `CN_BASELINE` and not with the reference.
 
 | ALT     | Segment                                                              |
 | ------- | -------------------------------------------------------------------- |
@@ -84,10 +85,14 @@ A segment at three copies is therefore a loss in the tetraploid line MOLT-4 and 
 A segment at the baseline copy number that keeps both parental haplotypes is not written.
 The segments are DepMap's absolute copy-number calls, made with [PureCN](https://github.com/lima1/PureCN) from whole-genome or whole-exome sequencing, so their boundaries are approximate and every record is flagged `IMPRECISE`.
 The profile, ploidy, and baseline are recorded in the `##cellme_copyNumberProfile`, `##cellme_ploidy`, and `##cellme_copyNumberBaseline` header lines.
+DepMap publishes copy number for the autosomes alone, so a track has no copy-number records on chromosomes X and Y.
+
 When a segment is lifted to another build, the whole segment follows the UCSC chain alignment between the builds, not just its two ends.
-Each stretch of it that aligns in order, on either strand and with no unaligned gap over 100 kb, becomes its own record, and a stretch with under 100 kb aligned that holds less than 5% of the segment's aligned bases is left out.
-Target bases that two segments both lift onto have no single copy number, so neither record covers them.
+Each stretch of it that aligns in order, on either strand and with no unaligned gap over 100 kb, is a candidate record.
+Target bases that several segments lift onto go to the first of them when they share a whole copy number and loss-of-heterozygosity status, and to none of them otherwise, since they then have no single copy number.
+A part shorter than 100 kb and shorter than 5% of its segment's aligned bases is left out, and each part that remains becomes its own record.
 A segment with nothing left is dropped with a warning, which mostly happens next to centromeres and on the short arms of acrocentric chromosomes.
+A copy-number segment that fails to lift never aborts the run, even with `--raise-on-liftover-fails`.
 DepMap publishes no absolute copy number for some cell lines; cellme then logs a warning and writes the mutations alone.
 To drop the copy-number records and keep only the mutations, filter the track with bcftools:
 
@@ -141,7 +146,7 @@ Every record is annotated with compact, self-describing INFO fields.
 | `PROTEIN_POS`    | String  | Affected protein position or range, 1-based.                                |
 | `SOURCE`         | String  | Source database and release, e.g. `DepMap Public 24Q4`.                     |
 | `ORIGINAL_BUILD` | String  | Genome build of the source coordinates before any liftover.                 |
-| `ORIGINAL_LOCUS` | String  | Original locus before liftover in UCSC position format, e.g. `chr17:7577022`. |
+| `ORIGINAL_LOCUS` | String  | Original locus before liftover in UCSC position format: `chr17:7577022` for a mutation, or the whole source segment for a copy-number record. |
 | `LIFTED`         | Flag    | Coordinate was lifted from `ORIGINAL_BUILD` to the output reference build.   |
 | `ANCHOR`         | String  | Provenance of the anchor base of an indel or copy-number record: `reference`, `source`, or `placeholder`. |
 

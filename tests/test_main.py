@@ -6,15 +6,18 @@ from typing import Callable
 import pysam
 import pytest
 from defopt import signature
+from pysam import bcftools
 from pytest import CaptureFixture
 from pytest import MonkeyPatch
 
 from cellme import __version__
 from cellme import main
 from cellme.cbioportal import Mutation
+from cellme.chain import LiftedInterval
 from cellme.copy_number import CopyNumberProfile
 from cellme.copy_number import CopyNumberSegment
 from cellme.depmap import DepMapModel
+from cellme.vcf import LiftedCoordinate
 
 SAMPLE_ID = "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE"
 
@@ -451,3 +454,54 @@ def test_cli_writes_copy_number_alterations_next_to_the_mutations(
     assert (gain.contig, gain.pos, gain.stop, gain.alts) == ("chr8", 200000, 145000000, ("<DUP>",))
     assert (gain.info["CN"], gain.info["CN_BASELINE"]) == (3, 2)
     assert insertion.info["GENE"] == "FLT3"
+
+
+def test_cli_lifts_copy_number_to_hg19_and_never_aborts_on_a_segment(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """Strict liftover aborts on a mutation alone; a segment that does not lift is dropped."""
+    _patch_depmap(monkeypatch, _flt3_itd(), _TRISOMY_8)
+    monkeypatch.setattr(
+        "cellme.tools.truth_track.make_lifter",
+        lambda *_a: lambda _contig, position: LiftedCoordinate(position - 100, False),
+    )
+    monkeypatch.setattr(
+        "cellme.tools.truth_track.make_interval_lifter",
+        lambda *_a: (
+            lambda contig, start, end: LiftedInterval(
+                [(start - 100, end - 100)] if contig == "8" else [], end - start + 1
+            )
+        ),
+    )
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "cellme",
+            "MV4-11",
+            "--build",
+            "hg19",
+            "--raise-on-liftover-fails",
+            "--output",
+            str(output),
+        ],
+    )
+    main.run()
+    with pysam.VariantFile(str(output)) as vcf:
+        gain, insertion = list(vcf)
+    assert (gain.contig, gain.pos, gain.stop) == ("chr8", 199900, 144999900)
+    assert gain.info["ORIGINAL_LOCUS"] == "chr8:200001-145000000"
+    assert gain.info["LIFTED"] is True
+    assert insertion.info["GENE"] == "FLT3"
+
+
+def test_cli_track_filters_down_to_the_mutations_with_bcftools(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """The README's bcftools filter keeps the mutations and drops every copy-number record."""
+    _patch_depmap(monkeypatch, _flt3_itd(), _TRISOMY_8)
+    output = tmp_path / "out.vcf.gz"
+    monkeypatch.setattr("sys.argv", ["cellme", "MV4-11", "--output", str(output)])
+    main.run()
+    kept = str(bcftools.view("-H", "-i", 'INFO/SVTYPE="."', str(output)))
+    assert [line.split("\t")[2] for line in kept.splitlines()] == ["FLT3:D600_L601insX"]

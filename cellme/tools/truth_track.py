@@ -81,7 +81,9 @@ def _load_copy_number(
     """Read a DepMap model's copy-number profile from the cached release, when it has one."""
     files = release.copy_number
     if files is None:
-        logger.warning(f"{release.label} has no copy-number files pinned; writing no segments")
+        logger.warning(
+            f"{release.label} has no copy-number files pinned; writing no copy-number records"
+        )
         return None
     profile = read_copy_number(
         profiles=fetch_release_file(release, files.profiles, session=session),
@@ -183,12 +185,13 @@ def truth_track(
     baseline that has lost heterozygosity as ``<CNV>``. A segment at the baseline
     that keeps both parental haplotypes is not written. Each record carries its
     whole copy number in ``CN``, its absolute copy number in ``ABSOLUTE_CN``, the
-    minor haplotype's copies in ``MINOR_CN``, and the ``LOH`` flag. When a
-    segment is lifted to another build, it follows the chain alignment between
-    the builds, and each part of it that aligns in order becomes its own record.
-    To keep the mutations alone, filter the track with
-    ``bcftools view -i 'INFO/SVTYPE="."'``. The ``ccle_2019`` source has no
-    copy-number segments.
+    minor haplotype's copies in ``MINOR_CN``, and the ``LOH`` flag. DepMap
+    publishes copy number for the autosomes alone, so a track has no copy-number
+    records on chromosomes X and Y. When a segment is lifted to another build, it
+    follows the chain alignment between the builds, and each part of it that
+    aligns in order becomes its own record. To keep the mutations alone, filter
+    the track with ``bcftools view -i 'INFO/SVTYPE="."'``. The ``ccle_2019``
+    source has no copy-number segments.
 
     After the records are built they are compared with the variants Cellosaurus
     curates from the literature for the cell line. A warning is logged for every
@@ -210,10 +213,13 @@ def truth_track(
     ``--contig-style ensembl`` for the unprefixed Ensembl names (1 through 22, X,
     Y, and MT) instead.
 
-    Liftover failures are lenient by default: a coordinate that cannot be lifted
-    to the target build is dropped with a warning, so the truth track still builds
-    from the coordinates that do lift. Pass ``--raise-on-liftover-fails`` to abort
-    the run on the first coordinate that fails to lift instead. Reference
+    Liftover failures are lenient by default: a mutation or copy-number segment
+    that cannot be lifted to the target build is dropped with a warning, so the
+    truth track still builds from the records that do lift. Pass
+    ``--raise-on-liftover-fails`` to abort the run on the first mutation that
+    fails to lift instead. Copy-number segments that fail to lift are always
+    dropped with a warning, since segments next to centromeres often have no
+    counterpart on the other build. Reference
     validation is strict by default: when ``reference`` is supplied, every emitted
     record's REF allele is checked against the reference sequence and a mismatch
     aborts the run, since a mismatch signals a miscalled record. Pass
@@ -231,17 +237,18 @@ def truth_track(
             CHROM column: ucsc for chr-prefixed names (the default) or ensembl for
             the unprefixed names.
         reference: Reference FASTA for the target build. It is used to place
-            spec-compliant anchor bases on insertions and deletions and, when
-            supplied, to validate that each record's REF allele matches the
-            reference. Without it, indel anchors come from the source when it
-            reports them on the target build and are marked ANCHOR=source, and
-            otherwise use a placeholder N marked ANCHOR=placeholder; no REF
+            spec-compliant anchor bases on insertions, deletions and copy-number
+            records and, when supplied, to validate that each mutation's REF
+            allele matches the reference. Without it, indel anchors come from the
+            source when it reports them on the target build and are marked
+            ANCHOR=source, and otherwise use a placeholder N marked
+            ANCHOR=placeholder, as every copy-number record does; no REF
             validation is performed.
         output: Output VCF path. Writes to standard output when omitted.
         study: cBioPortal study identifier to query in place of ccle_broad_2019.
             Only valid with the ccle_2019 source.
-        raise_on_liftover_fails: Abort the run on a variant that cannot be lifted
-            to the target build instead of dropping it with a warning.
+        raise_on_liftover_fails: Abort the run on a mutation that cannot be
+            lifted to the target build instead of dropping it with a warning.
         skip_ref_mismatch: Drop and warn on a record whose REF allele does not
             match the reference instead of aborting the run. Has no effect unless
             ``reference`` is supplied.
@@ -287,7 +294,6 @@ def truth_track(
             context,
             lift_interval=make_interval_lifter(context.source_build, build),
             anchor_base=anchor_base,
-            raise_on_liftover_fails=raise_on_liftover_fails,
         )
         if unplaced:
             logger.warning(

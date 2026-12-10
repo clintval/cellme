@@ -6,14 +6,26 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from liftover import default_cache_dir
 from liftover import get_lifter
 
 from cellme.builds import GenomeBuild
 
-LiftInterval = Callable[[str, int, int], list[tuple[int, int]]]
-"""A callable lifting a source (contig, 1-based start, 1-based end) to 1-based target spans."""
+
+class LiftedInterval(NamedTuple):
+    """The target spans a source interval lifts to, and how much of it aligns anywhere."""
+
+    spans: list[tuple[int, int]]
+    """The 1-based inclusive target spans on the same contig, merged and in increasing order."""
+
+    aligned: int
+    """The bases of the interval that align to the target build, on any contig."""
+
+
+LiftInterval = Callable[[str, int, int], LiftedInterval]
+"""A callable lifting a source (contig, 1-based start, 1-based end) onto the target build."""
 
 MAX_GAP: int = 100_000
 """The largest unaligned gap, in bases on either build, that one lifted span bridges."""
@@ -23,6 +35,27 @@ FRAGMENT_SHARE: float = 0.05
 
 FRAGMENT_BASES: int = 100_000
 """A run holding fewer aligned bases than this, and too small a share, is a fragment."""
+
+
+def is_fragment(bases: int, aligned: int) -> bool:
+    """
+    Return whether a part of an interval is too small to keep.
+
+    Args:
+        bases: The bases of the part.
+        aligned: The bases of the whole interval that align to the target build.
+
+    Returns:
+        True when the part has fewer than :data:`FRAGMENT_BASES` bases and less
+        than :data:`FRAGMENT_SHARE` of the interval's aligned bases.
+    """
+    return bases < min(FRAGMENT_BASES, FRAGMENT_SHARE * aligned)
+
+
+def _contig(name: str) -> str:
+    """Return a chain file's contig name in cellme's internal style: unprefixed, ``MT``."""
+    contig = name.removeprefix("chr")
+    return "MT" if contig == "M" else contig
 
 
 @dataclass(frozen=True)
@@ -35,7 +68,7 @@ class Chain:
     """
 
     target_contig: str
-    """The target contig name without a ``chr`` prefix."""
+    """The target contig name in cellme's internal style."""
 
     target_size: int
     """The length of the target contig."""
@@ -67,7 +100,7 @@ def read_chains(path: Path) -> dict[str, list[Chain]]:
         path: The chain file, with the source build as its reference (``t``) side.
 
     Returns:
-        The chains keyed by source contig name without a ``chr`` prefix.
+        The chains keyed by source contig name in cellme's internal style.
     """
     chains: dict[str, list[Chain]] = {}
     opener = gzip.open if path.suffix == ".gz" else open
@@ -94,7 +127,7 @@ def read_chains(path: Path) -> dict[str, list[Chain]]:
                 source += size + int(fields[1])
                 target += size + int(fields[2])
             chain = Chain(
-                target_contig=header[7].removeprefix("chr"),
+                target_contig=_contig(header[7]),
                 target_size=int(header[8]),
                 negative_strand=header[9] == "-",
                 source_start=int(header[5]),
@@ -103,7 +136,7 @@ def read_chains(path: Path) -> dict[str, list[Chain]]:
                 target_starts=tuple(target_starts),
                 sizes=tuple(sizes),
             )
-            chains.setdefault(header[2].removeprefix("chr"), []).append(chain)
+            chains.setdefault(_contig(header[2]), []).append(chain)
     return chains
 
 
@@ -120,27 +153,26 @@ def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 def lift_interval(
     chains: dict[str, list[Chain]], contig: str, start: int, end: int
-) -> list[tuple[int, int]]:
+) -> LiftedInterval:
     """
     Lift a source interval onto the target build through its chain alignment.
 
     Within each chain onto the same contig, the aligned blocks inside the
     interval form runs that break wherever the unaligned gap between blocks
     exceeds :data:`MAX_GAP` on either build. Each run becomes a span from its
-    first to its last aligned target base, on either strand. A run is a fragment
-    and is left out when it holds fewer than :data:`FRAGMENT_BASES` aligned
-    bases and less than :data:`FRAGMENT_SHARE` of the interval's aligned bases,
-    counting blocks onto every contig.
+    first to its last aligned target base, on either strand. A run that
+    :func:`is_fragment` finds too small, against the interval's aligned bases on
+    every contig, is left out.
 
     Args:
         chains: The chains keyed by source contig, from :func:`read_chains`.
-        contig: The source contig name without a ``chr`` prefix.
+        contig: The source contig name in cellme's internal style.
         start: The 1-based first position of the interval.
         end: The 1-based last position of the interval.
 
     Returns:
-        The 1-based inclusive target spans on the same contig, merged and in
-        increasing order, or an empty list when no part of the interval lifts.
+        The interval's target spans on the same contig, with no spans when no
+        part of it lifts, and its aligned bases.
     """
     low, high = start - 1, end
     runs: list[tuple[int, int, int]] = []
@@ -172,8 +204,8 @@ def lift_interval(
                 run = [block_low, block_high, target_low, target_high, block_high - block_low]
         if run:
             runs.append(_target_span(chain, run))
-    least = min(FRAGMENT_BASES, FRAGMENT_SHARE * aligned)
-    return _merge([(first, last) for first, last, bases in runs if bases >= least])
+    kept = [(first, last) for first, last, bases in runs if not is_fragment(bases, aligned)]
+    return LiftedInterval(_merge(kept), aligned)
 
 
 def _target_span(chain: Chain, run: list[int]) -> tuple[int, int, int]:
@@ -204,8 +236,9 @@ def chain_path(source: GenomeBuild, target: GenomeBuild) -> Path:
     get_lifter(source.ucsc_name, target.ucsc_name)
     name = f"{source.ucsc_name}To{target.ucsc_name[:1].upper()}{target.ucsc_name[1:]}.over.chain.gz"
     for directory in (Path(default_cache_dir()), Path.home() / ".liftover"):
-        if (directory / name).is_file():
-            return directory / name
+        path = directory / name
+        if path.is_file() and path.stat().st_size > 0:
+            return path
     raise FileNotFoundError(f"No cached liftover chain file named {name!r}")
 
 

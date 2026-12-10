@@ -9,10 +9,12 @@ import pytest
 from cellme.builds import ContigStyle
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import Mutation
+from cellme.chain import LiftedInterval
 from cellme.chain import LiftInterval
 from cellme.copy_number import CopyNumberEvent
 from cellme.copy_number import CopyNumberProfile
 from cellme.copy_number import CopyNumberSegment
+from cellme.vcf import COPY_NUMBER_INFO_FIELDS
 from cellme.vcf import INFO_FIELDS
 from cellme.vcf import LiftedCoordinate
 from cellme.vcf import LiftoverError
@@ -580,6 +582,9 @@ def test_header_declares_reference_contigs_and_full_info_schema() -> None:
     assert "##contig=<ID=chr17,length=83257441>" in header_text
     for field in INFO_FIELDS:
         assert f"##INFO=<ID={field.key}," in header_text
+    assert "##ALT=" not in header_text
+    for field in COPY_NUMBER_INFO_FIELDS:
+        assert f"##INFO=<ID={field.key}," not in header_text
 
 
 def test_header_records_the_source_and_its_citation() -> None:
@@ -898,8 +903,9 @@ def test_copy_number_records_keep_only_alterations_in_contig_order() -> None:
 def lift_by_start(spans: dict[int, list[tuple[int, int]]]) -> LiftInterval:
     """Return an interval lifter that maps each segment, by its start, to fixed target spans."""
 
-    def lift(_contig: str, start: int, _end: int) -> list[tuple[int, int]]:
-        return spans.get(start, [])
+    def lift(_contig: str, start: int, _end: int) -> LiftedInterval:
+        lifted = spans.get(start, [])
+        return LiftedInterval(lifted, sum(end - first + 1 for first, end in lifted))
 
     return lift
 
@@ -938,6 +944,62 @@ def test_copy_number_records_leave_out_target_bases_two_segments_lift_onto() -> 
     ]
 
 
+SECOND_GAIN = CopyNumberSegment("17", 79000001, 80000000, 5.2, None, False)
+
+
+def test_copy_number_records_give_shared_bases_to_the_first_segment_with_the_same_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lift = lift_by_start({
+        GAIN.start: [(1, 1_000_000)],
+        SECOND_GAIN.start: [(500_001, 1_500_000)],
+        LOSS.start: [(900_001, 2_000_000)],
+    })
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, SECOND_GAIN, LOSS))
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            profile, CONTEXT, lift_interval=lift, anchor_base=None
+        )
+    assert [(r.alternate_allele, r.position, r.end) for r in records] == [
+        ("<DUP>", 1, 900_000),
+        ("<DEL>", 1_500_000, 2_000_000),
+    ]
+    assert dropped == 0
+    assert caplog.text == ""
+
+
+def test_copy_number_records_drop_a_part_left_too_small_by_shared_bases(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lift = lift_by_start({
+        GAIN.start: [(40_000_001, 80_000_000)],
+        NEUTRAL.start: [(40_000_011, 80_000_000)],
+    })
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, NEUTRAL))
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            profile, CONTEXT, lift_interval=lift, anchor_base=None
+        )
+    assert (records, dropped) == ([], 1)
+    assert "chr17:40416626-78439467" in caplog.text
+
+
+def test_copy_number_record_starts_at_the_first_base_of_a_contig() -> None:
+    segment = CopyNumberSegment("17", 1, 500000, 3.0, 1.0, False)
+    record = build_copy_number_record(
+        segment, CopyNumberEvent.DEL, TETRAPLOID, SAME_BUILD_CONTEXT, anchor_base=None
+    )
+    assert (record.position, record.end) == (1, 500000)
+
+
+def test_copy_number_record_rounds_its_whole_copies_from_the_written_copy_number() -> None:
+    segment = CopyNumberSegment("17", 1001, 2000, 10.498, None, False)
+    record = build_copy_number_record(
+        segment, CopyNumberEvent.DUP, TETRAPLOID, SAME_BUILD_CONTEXT, anchor_base=None
+    )
+    assert (record.info["ABSOLUTE_CN"], record.info["CN"]) == (10.5, 11)
+
+
 def test_copy_number_records_keep_spans_that_only_touch() -> None:
     lift = lift_by_start({LOSS.start: [(1001, 2000)], GAIN.start: [(2001, 3000)]})
     profile = CopyNumberProfile("PR-JIWarm", 4.2399, (LOSS, GAIN))
@@ -968,14 +1030,6 @@ def test_copy_number_records_drop_a_segment_that_does_not_lift(
         )
     assert ([record.contig for record in records], dropped) == (["9"], 2)
     assert "chr17:443423-10309479" in caplog.text
-    with pytest.raises(LiftoverError, match="copy-number segment"):
-        build_copy_number_records(
-            TETRAPLOID,
-            CONTEXT,
-            lift_interval=lift,
-            anchor_base=None,
-            raise_on_liftover_fails=True,
-        )
 
 
 def test_header_declares_the_copy_number_alleles_and_profile() -> None:
@@ -985,6 +1039,8 @@ def test_header_declares_the_copy_number_alleles_and_profile() -> None:
     assert "##cellme_copyNumberProfile=PR-JIWarm" in header_text
     assert "##cellme_ploidy=4.24" in header_text
     assert "##cellme_copyNumberBaseline=4" in header_text
+    for field in COPY_NUMBER_INFO_FIELDS:
+        assert f"##INFO=<ID={field.key}," in header_text
     assert "cellme_ploidy" not in str(build_header(SAME_BUILD_CONTEXT, "0.1.0"))
 
 

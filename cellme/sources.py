@@ -1,4 +1,4 @@
-"""The mutation sources cellme can build a truth track from."""
+"""The sources of mutations, and copy number, that cellme can build a truth track from."""
 
 from enum import StrEnum
 
@@ -17,13 +17,13 @@ class Source(StrEnum):
     """
     A somatic mutation source for a cell line truth track.
 
-    ``depmap_24q4``, the default, is the DepMap Public 24Q4 release of
-    model-level somatic mutation calls on GRCh38, downloaded once from its
-    figshare mirror and cached locally. ``ccle_2019`` is the 2019 Cancer Cell
-    Line Encyclopedia study ``ccle_broad_2019``, fetched per cell line from the
-    cBioPortal REST API on GRCh37. DepMap's newer calls recover longer indels
-    that the 2019 study misses, such as the FLT3 internal tandem duplication in
-    MV4-11.
+    The default, ``depmap_24q4``, is the DepMap Public 24Q4 release of
+    model-level somatic mutation calls and absolute copy-number segments on
+    GRCh38, downloaded once from its figshare mirror and cached locally. The
+    ``ccle_2019`` source is the 2019 Cancer Cell Line Encyclopedia study
+    ``ccle_broad_2019``, fetched per cell line from the cBioPortal REST API on
+    GRCh37. DepMap's newer calls recover longer indels that the 2019 study
+    misses, such as the FLT3 internal tandem duplication in MV4-11.
     """
 
     ccle_2019 = "ccle_2019"
