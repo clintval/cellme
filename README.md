@@ -89,7 +89,11 @@ Each stretch of it that aligns in order, on either strand and with no unaligned 
 Target bases that two segments both lift onto have no single copy number, so neither record covers them.
 A segment with nothing left is dropped with a warning, which mostly happens next to centromeres and on the short arms of acrocentric chromosomes.
 DepMap publishes no absolute copy number for some cell lines; cellme then logs a warning and writes the mutations alone.
-Pass `--no-copy-number` to leave the copy-number records out.
+To drop the copy-number records and keep only the mutations, filter the track with bcftools:
+
+```bash
+bcftools view -i 'INFO/SVTYPE="."' MV4-11.hg38.vcf.gz
+```
 
 ## Known-Variant Check
 

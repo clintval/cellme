@@ -451,18 +451,3 @@ def test_cli_writes_copy_number_alterations_next_to_the_mutations(
     assert (gain.contig, gain.pos, gain.stop, gain.alts) == ("chr8", 200000, 145000000, ("<DUP>",))
     assert (gain.info["CN"], gain.info["CN_BASELINE"]) == (3, 2)
     assert insertion.info["GENE"] == "FLT3"
-
-
-def test_cli_no_copy_number_writes_the_mutations_alone(
-    monkeypatch: MonkeyPatch, tmp_path: Path
-) -> None:
-    """--no-copy-number should leave the segments, and their meta-lines, out of the track."""
-    _patch_depmap(monkeypatch, _flt3_itd(), _TRISOMY_8)
-    output = tmp_path / "out.vcf"
-    monkeypatch.setattr(
-        "sys.argv", ["cellme", "MV4-11", "--no-copy-number", "--output", str(output)]
-    )
-    main.run()
-    with pysam.VariantFile(str(output)) as vcf:
-        assert "cellme_copyNumberProfile" not in str(vcf.header)
-        assert [record.info["GENE"] for record in vcf] == ["FLT3"]

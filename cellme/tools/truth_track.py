@@ -104,7 +104,7 @@ def _load_copy_number(
 
 
 def _load_depmap(
-    query: str, source: Source, build: GenomeBuild, session: requests.Session, *, copy_number: bool
+    query: str, source: Source, build: GenomeBuild, session: requests.Session
 ) -> tuple[TrackContext, list[Mutation], str | None, CopyNumberProfile | None]:
     """Resolve a query to a DepMap model and read its calls from the cached release."""
     release = _DEPMAP_RELEASES[source]
@@ -121,8 +121,7 @@ def _load_depmap(
         target_build=build,
         citation=release.citation,
     )
-    profile = _load_copy_number(release, model, session) if copy_number else None
-    return context, mutations, model.rrid, profile
+    return context, mutations, model.rrid, _load_copy_number(release, model, session)
 
 
 def _check_cellosaurus(
@@ -153,7 +152,6 @@ def truth_track(
     reference: Path | None = None,
     output: Path | None = None,
     study: str | None = None,
-    copy_number: bool = True,
     raise_on_liftover_fails: bool = False,
     skip_ref_mismatch: bool = False,
     skip_cellosaurus_check: bool = False,
@@ -184,11 +182,13 @@ def truth_track(
     baseline is written as ``<DEL>``, one with more as ``<DUP>``, and one at the
     baseline that has lost heterozygosity as ``<CNV>``. A segment at the baseline
     that keeps both parental haplotypes is not written. Each record carries its
-    absolute copy number in ``CN``, the minor haplotype's copies in ``MINOR_CN``,
-    and the ``LOH`` flag. When a segment is lifted to another build, an end
-    that has no counterpart there moves inward to the nearest position that
-    lifts. Pass ``--no-copy-number`` to write the mutations alone.
-    The ``ccle_2019`` source has no copy-number segments.
+    whole copy number in ``CN``, its absolute copy number in ``ABSOLUTE_CN``, the
+    minor haplotype's copies in ``MINOR_CN``, and the ``LOH`` flag. When a
+    segment is lifted to another build, it follows the chain alignment between
+    the builds, and each part of it that aligns in order becomes its own record.
+    To keep the mutations alone, filter the track with
+    ``bcftools view -i 'INFO/SVTYPE="."'``. The ``ccle_2019`` source has no
+    copy-number segments.
 
     After the records are built they are compared with the variants Cellosaurus
     curates from the literature for the cell line. A warning is logged for every
@@ -240,9 +240,6 @@ def truth_track(
         output: Output VCF path. Writes to standard output when omitted.
         study: cBioPortal study identifier to query in place of ccle_broad_2019.
             Only valid with the ccle_2019 source.
-        copy_number: Write the cell line's copy-number alterations as <DEL>, <DUP>
-            and <CNV> records next to its mutations. Only the DepMap sources have
-            them.
         raise_on_liftover_fails: Abort the run on a variant that cannot be lifted
             to the target build instead of dropping it with a warning.
         skip_ref_mismatch: Drop and warn on a record whose REF allele does not
@@ -261,9 +258,7 @@ def truth_track(
                 query, study or DEFAULT_STUDY, build, session
             )
         else:
-            context, mutations, rrid, profile = _load_depmap(
-                query, source, build, session, copy_number=copy_number
-            )
+            context, mutations, rrid, profile = _load_depmap(query, source, build, session)
     logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id!r}")
 
     lift_position = make_lifter(context.source_build, build)
