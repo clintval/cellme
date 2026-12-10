@@ -256,11 +256,8 @@ def fetch_release_file(
     return destination
 
 
-Trimmed = Annotated[str, "trimmed"]
-"""Text that a release may pad with spaces, read without them, and as None when only spaces."""
-
-WholeNumber = Annotated[int, "whole number"]
-"""An integer that a release may write with a trailing ``.0``."""
+Trimmed = Annotated[str | None, "trimmed"]
+"""Text read without the whitespace a release may pad it with, and as None when blank."""
 
 ConsequenceTerms = Annotated[tuple[str, ...], "consequence terms"]
 """The ``&``-joined VEP consequence terms of a variant, most severe first."""
@@ -271,19 +268,8 @@ def _trimmed(text: str) -> str | None:
     return text.strip() or None
 
 
-def _whole_number(text: str) -> int | None:
-    """Read an integer that may carry a trailing ``.0``, or None from a blank cell."""
-    if not text.strip():
-        return None
-    number = float(text)
-    if not number.is_integer():
-        raise ValueError(f"Expected a whole number, not {text!r}!")
-    return int(number)
-
-
 _CODECS: Codecs = {
     Trimmed: FieldCodec(from_text=_trimmed, into_text=lambda text: text or ""),
-    WholeNumber: FieldCodec(from_text=_whole_number, into_text=str),
     ConsequenceTerms: delimited(str, sep="&", container=tuple),
 }
 """How the fields of a DepMap row that need more than a plain cast are read."""
@@ -336,9 +322,9 @@ class _ModelRow:
     model_id: str
     cell_line_name: str
     stripped_cell_line_name: str
-    ccle_name: Trimmed | None
-    rrid: Trimmed | None
-    lineage: Trimmed | None
+    ccle_name: Trimmed
+    rrid: Trimmed
+    lineage: Trimmed
     extra: ExtraColumns = ()
 
 
@@ -506,10 +492,10 @@ class MutationRow:
     reference: str
     alternate: str
     consequence: ConsequenceTerms
-    protein_change: Trimmed | None
+    protein_change: str | None
     gene: str
-    entrez_gene_id: WholeNumber | None
-    mane_select: Trimmed | None
+    entrez_gene_id: int | None
+    mane_select: str | None
     model_id: str
     extra: ExtraColumns = ()
 
@@ -615,7 +601,15 @@ def read_mutations(path: Path, model: DepMapModel) -> list[Mutation]:
     return mutations
 
 
-_DNA_DATATYPES: tuple[str, ...] = ("wgs", "wes")
+class _Datatype(StrEnum):
+    """The kind of sequencing a release profiles a model with."""
+
+    WGS = "wgs"
+    WES = "wes"
+    RNA = "rna"
+
+
+_DNA_DATATYPES: tuple[_Datatype, ...] = (_Datatype.WGS, _Datatype.WES)
 """The profile data types copy number is called from, most trusted first."""
 
 
@@ -625,7 +619,7 @@ class _ProfileRow:
 
     profile_id: str
     model_id: str
-    datatype: str
+    datatype: _Datatype
     extra: ExtraColumns = ()
 
 
@@ -690,7 +684,6 @@ def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[st
 class _LohStatus(StrEnum):
     """The loss-of-heterozygosity status a release gives a copy-number segment."""
 
-    NONE = ""
     LOH = "LOH"
     COPY_NEUTRAL_LOH = "COPY-NEUTRAL LOH"
     WHOLE_ARM_LOH = "WHOLE ARM LOH"
@@ -707,7 +700,7 @@ class _SegmentRow:
     end: int
     total_copies: float | None
     minor_copies: float | None
-    loh_status: _LohStatus
+    loh_status: _LohStatus | None
     extra: ExtraColumns = ()
 
 
@@ -735,7 +728,7 @@ def _segment_from_row(row: _SegmentRow) -> CopyNumberSegment | None:
         end=row.end,
         total_copies=row.total_copies,
         minor_copies=row.minor_copies,
-        loss_of_heterozygosity=row.loh_status is not _LohStatus.NONE,
+        loss_of_heterozygosity=row.loh_status is not None,
     )
 
 

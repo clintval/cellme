@@ -322,28 +322,6 @@ def test_read_mutations_reads_empty_cells_as_missing(tmp_path: Path) -> None:
     assert mutation.refseq_mrna_id is None
 
 
-def test_read_mutations_reads_an_entrez_gene_id_written_as_a_float(tmp_path: Path) -> None:
-    path = _write_csv(
-        tmp_path / "OmicsSomaticMutations.csv", [{**FLT3_ITD_CSV_ROW, "EntrezGeneID": "2322.0"}]
-    )
-    (mutation,) = read_mutations(path, MV411)
-    assert mutation.entrez_gene_id == 2322
-
-
-def test_read_mutations_reads_padded_and_blank_cells(tmp_path: Path) -> None:
-    row = {
-        **FLT3_ITD_CSV_ROW,
-        "ProteinChange": "  p.D600_L601insHVDFREYEYD ",
-        "EntrezGeneID": "  ",
-        "VepManeSelect": "   ",
-    }
-    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
-    (mutation,) = read_mutations(path, MV411)
-    assert mutation.protein_change == "D600_L601insHVDFREYEYD"
-    assert mutation.entrez_gene_id is None
-    assert mutation.refseq_mrna_id is None
-
-
 def test_read_mutations_reads_the_consequence_terms_in_order(tmp_path: Path) -> None:
     row = {**FLT3_ITD_CSV_ROW, "VariantInfo": "stop_gained&frameshift_variant", "Alt": "T"}
     path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
@@ -545,6 +523,14 @@ def test_read_copy_number_reads_every_loh_status(tmp_path: Path, status: str, lo
 def test_read_copy_number_rejects_an_unknown_loh_status(tmp_path: Path) -> None:
     tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0", "0.0", "loh")])
     with pytest.raises(ReleaseTableError, match="field 'loh_status'"):
+        read_copy_number(**tables, model=MV411)
+
+
+def test_read_copy_number_rejects_an_unknown_datatype(tmp_path: Path) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0")])
+    text = tables["profiles"].read_text()
+    tables["profiles"].write_text(text.replace(",wes,", ",WES,"))
+    with pytest.raises(ReleaseTableError, match="field 'datatype'"):
         read_copy_number(**tables, model=MV411)
 
 
