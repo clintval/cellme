@@ -5,8 +5,12 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
+from typing import ClassVar
+from typing import TextIO
+from typing import Unpack
 
 import requests
 from rapidfuzz import fuzz
@@ -15,7 +19,10 @@ from typeline import Codecs
 from typeline import CsvReader
 from typeline import ExtraColumns
 from typeline import FieldCodec
+from typeline import FixedRecordType
+from typeline import ReaderOptions
 from typeline import RecordType
+from typeline.codecs import delimited
 
 from cellme.cache import cache_root
 from cellme.cbioportal import AmbiguousCellLineError
@@ -248,33 +255,57 @@ def fetch_release_file(
 
 
 Trimmed = Annotated[str, "trimmed"]
-"""Text that a release may pad with spaces, read without them."""
+"""Text that a release may pad with spaces, read without them, and as None when only spaces."""
 
 WholeNumber = Annotated[int, "whole number"]
 """An integer that a release may write with a trailing ``.0``."""
 
+ConsequenceTerms = Annotated[tuple[str, ...], "consequence terms"]
+"""The ``&``-joined VEP consequence terms of a variant, most severe first."""
+
+
+def _trimmed(text: str) -> str | None:
+    """Read padded text without its padding, or None when it is only padding."""
+    return text.strip() or None
+
+
+def _whole_number(text: str) -> int | None:
+    """Read an integer that may carry a trailing ``.0``, or None from a blank cell."""
+    if not text.strip():
+        return None
+    number = float(text)
+    if not number.is_integer():
+        raise ValueError(f"Expected a whole number, not {text!r}!")
+    return int(number)
+
+
 _CODECS: Codecs = {
-    Trimmed: FieldCodec(from_text=str.strip, into_text=str),
-    WholeNumber: FieldCodec(from_text=lambda text: int(float(text)), into_text=str),
+    Trimmed: FieldCodec(from_text=_trimmed, into_text=lambda text: text or ""),
+    WholeNumber: FieldCodec(from_text=_whole_number, into_text=str),
+    ConsequenceTerms: delimited(str, sep="&", container=tuple),
 }
 """How the fields of a DepMap row that need more than a plain cast are read."""
 
 
-def _read_table(
-    row_type: type[RecordType], path: Path, columns: Mapping[str, str]
-) -> CsvReader[RecordType]:
+class _DepMapReader(CsvReader[RecordType]):
     """
-    Open a table of a DepMap release as typed rows.
+    A reader of one table of a DepMap release.
 
-    Args:
-        row_type: The dataclass to read each row into.
-        path: The path to the table.
-        columns: The column each field of the row type is read from, by field name.
-
-    Returns:
-        A reader of the table's rows in file order, which treats no line as a comment.
+    Every row is decoded, so a malformed cell anywhere in a table raises a
+    ``ValueError`` that names its line and field. No line is a comment, since a
+    release has none.
     """
-    return CsvReader.from_path[row_type](path, rename=columns, codecs=_CODECS, comment_prefixes=())
+
+    columns: ClassVar[Mapping[str, str]] = {}
+    """The column each field of the row type is read from, by field name."""
+
+    def __init__(self, handle: TextIO, /, **options: Unpack[ReaderOptions]) -> None:
+        defaults: ReaderOptions = {
+            "rename": self.columns,
+            "codecs": _CODECS,
+            "comment_prefixes": (),
+        }
+        super().__init__(handle, **(defaults | options))
 
 
 @dataclass(frozen=True)
@@ -290,15 +321,17 @@ class _ModelRow:
     extra: ExtraColumns = ()
 
 
-_MODEL_COLUMNS: dict[str, str] = {
-    "model_id": "ModelID",
-    "cell_line_name": "CellLineName",
-    "stripped_cell_line_name": "StrippedCellLineName",
-    "ccle_name": "CCLEName",
-    "rrid": "RRID",
-    "lineage": "OncotreeLineage",
-}
-"""The ``Model.csv`` column each field of a model row is read from."""
+class _ModelReader(_DepMapReader[_ModelRow], FixedRecordType):
+    """A reader of a release's ``Model.csv``."""
+
+    columns: ClassVar[Mapping[str, str]] = {
+        "model_id": "ModelID",
+        "cell_line_name": "CellLineName",
+        "stripped_cell_line_name": "StrippedCellLineName",
+        "ccle_name": "CCLEName",
+        "rrid": "RRID",
+        "lineage": "OncotreeLineage",
+    }
 
 
 def read_models(path: Path) -> list[DepMapModel]:
@@ -311,17 +344,18 @@ def read_models(path: Path) -> list[DepMapModel]:
     Returns:
         The models in file order.
     """
-    return [
-        DepMapModel(
-            model_id=row.model_id,
-            cell_line_name=row.cell_line_name,
-            stripped_cell_line_name=row.stripped_cell_line_name,
-            ccle_name=row.ccle_name or None,
-            rrid=row.rrid or None,
-            lineage=row.lineage or None,
-        )
-        for row in _read_table(_ModelRow, path, _MODEL_COLUMNS)
-    ]
+    with _ModelReader.from_path(path) as reader:
+        return [
+            DepMapModel(
+                model_id=row.model_id,
+                cell_line_name=row.cell_line_name,
+                stripped_cell_line_name=row.stripped_cell_line_name,
+                ccle_name=row.ccle_name,
+                rrid=row.rrid,
+                lineage=row.lineage,
+            )
+            for row in reader
+        ]
 
 
 def resolve_model(query: str, models: list[DepMapModel]) -> DepMapModel:
@@ -408,7 +442,7 @@ def _protein_positions(protein_change: str | None) -> tuple[int | None, int | No
     return start, end
 
 
-def _variant_class(consequence: str, reference: str, alternate: str) -> str:
+def _variant_class(consequence: ConsequenceTerms, reference: str, alternate: str) -> str:
     """
     Map a VEP consequence to a MAF variant classification.
 
@@ -417,7 +451,7 @@ def _variant_class(consequence: str, reference: str, alternate: str) -> str:
     deletion form, and in-frame or frameshift form, from the allele lengths.
 
     Args:
-        consequence: The ``&``-joined VEP consequence terms of the variant.
+        consequence: The VEP consequence terms of the variant, most severe first.
         reference: The VCF-style reference allele.
         alternate: The VCF-style alternate allele.
 
@@ -425,7 +459,7 @@ def _variant_class(consequence: str, reference: str, alternate: str) -> str:
         The MAF variant classification, or the leading VEP term itself when it
         has no MAF equivalent.
     """
-    term = consequence.split("&", 1)[0]
+    term = consequence[0] if consequence else ""
     if term in _VEP_TO_MAF:
         return _VEP_TO_MAF[term]
     if term not in _LENGTH_DEPENDENT_TERMS:
@@ -447,31 +481,30 @@ class MutationRow:
     position: int
     reference: str
     alternate: str
-    consequence: str
-    """The ``&``-joined VEP consequence terms of the variant."""
-
+    consequence: ConsequenceTerms
     protein_change: Trimmed | None
     gene: str
     entrez_gene_id: WholeNumber | None
-
     mane_select: Trimmed | None
     model_id: str
     extra: ExtraColumns = ()
 
 
-_MUTATION_COLUMNS: dict[str, str] = {
-    "chromosome": "Chrom",
-    "position": "Pos",
-    "reference": "Ref",
-    "alternate": "Alt",
-    "consequence": "VariantInfo",
-    "protein_change": "ProteinChange",
-    "gene": "HugoSymbol",
-    "entrez_gene_id": "EntrezGeneID",
-    "mane_select": "VepManeSelect",
-    "model_id": "ModelID",
-}
-"""The ``OmicsSomaticMutations.csv`` column each field of a mutation row is read from."""
+class _MutationReader(_DepMapReader[MutationRow], FixedRecordType):
+    """A reader of a release's ``OmicsSomaticMutations.csv``."""
+
+    columns: ClassVar[Mapping[str, str]] = {
+        "chromosome": "Chrom",
+        "position": "Pos",
+        "reference": "Ref",
+        "alternate": "Alt",
+        "consequence": "VariantInfo",
+        "protein_change": "ProteinChange",
+        "gene": "HugoSymbol",
+        "entrez_gene_id": "EntrezGeneID",
+        "mane_select": "VepManeSelect",
+        "model_id": "ModelID",
+    }
 
 
 def mutation_from_row(row: MutationRow) -> Mutation:
@@ -545,12 +578,11 @@ def read_mutations(path: Path, model: DepMapModel) -> list[Mutation]:
     Raises:
         NoMutationCallsError: When the model has no calls in the table, which
             means it was not sequenced for this release.
+        ValueError: When a column is missing or a cell is malformed in any row,
+            not only in the model's rows.
     """
-    mutations = [
-        mutation_from_row(row)
-        for row in _read_table(MutationRow, path, _MUTATION_COLUMNS)
-        if row.model_id == model.model_id
-    ]
+    with _MutationReader.from_path(path) as reader:
+        mutations = [mutation_from_row(row) for row in reader if row.model_id == model.model_id]
     if not mutations:
         raise NoMutationCallsError(
             f"DepMap model {model.model_id} ({model.cell_line_name}) has no somatic "
@@ -573,12 +605,14 @@ class _ProfileRow:
     extra: ExtraColumns = ()
 
 
-_PROFILE_COLUMNS: dict[str, str] = {
-    "profile_id": "ProfileID",
-    "model_id": "ModelID",
-    "datatype": "Datatype",
-}
-"""The ``OmicsProfiles.csv`` column each field of a profile row is read from."""
+class _ProfileReader(_DepMapReader[_ProfileRow], FixedRecordType):
+    """A reader of a release's ``OmicsProfiles.csv``."""
+
+    columns: ClassVar[Mapping[str, str]] = {
+        "profile_id": "ProfileID",
+        "model_id": "ModelID",
+        "datatype": "Datatype",
+    }
 
 
 @dataclass(frozen=True)
@@ -590,8 +624,10 @@ class _DefaultProfileRow:
     extra: ExtraColumns = ()
 
 
-_DEFAULT_PROFILE_COLUMNS: dict[str, str] = {"model_id": "ModelID", "profile_id": "ProfileID"}
-"""The ``OmicsDefaultModelProfiles.csv`` column each field of a default row is read from."""
+class _DefaultProfileReader(_DepMapReader[_DefaultProfileRow], FixedRecordType):
+    """A reader of a release's ``OmicsDefaultModelProfiles.csv``."""
+
+    columns: ClassVar[Mapping[str, str]] = {"model_id": "ModelID", "profile_id": "ProfileID"}
 
 
 def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[str]:
@@ -609,16 +645,14 @@ def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[st
     Returns:
         The identifiers of the model's DNA profiles in preference order.
     """
-    preferred = {
-        row.profile_id
-        for row in _read_table(_DefaultProfileRow, defaults, _DEFAULT_PROFILE_COLUMNS)
-        if row.model_id == model.model_id
-    }
-    datatypes = {
-        row.profile_id: row.datatype
-        for row in _read_table(_ProfileRow, profiles, _PROFILE_COLUMNS)
-        if row.model_id == model.model_id and row.datatype in _DNA_DATATYPES
-    }
+    with _DefaultProfileReader.from_path(defaults) as reader:
+        preferred = {row.profile_id for row in reader if row.model_id == model.model_id}
+    with _ProfileReader.from_path(profiles) as reader:
+        datatypes = {
+            row.profile_id: row.datatype
+            for row in reader
+            if row.model_id == model.model_id and row.datatype in _DNA_DATATYPES
+        }
     return sorted(
         datatypes,
         key=lambda profile: (
@@ -627,6 +661,16 @@ def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[st
             profile,
         ),
     )
+
+
+class _LohStatus(StrEnum):
+    """The loss-of-heterozygosity status a release gives a copy-number segment."""
+
+    NONE = ""
+    LOH = "LOH"
+    COPY_NEUTRAL_LOH = "COPY-NEUTRAL LOH"
+    WHOLE_ARM_LOH = "WHOLE ARM LOH"
+    WHOLE_ARM_COPY_NEUTRAL_LOH = "WHOLE ARM COPY-NEUTRAL LOH"
 
 
 @dataclass(frozen=True)
@@ -639,20 +683,22 @@ class _SegmentRow:
     end: int
     total_copies: float | None
     minor_copies: float | None
-    loh_status: str
+    loh_status: _LohStatus
     extra: ExtraColumns = ()
 
 
-_SEGMENT_COLUMNS: dict[str, str] = {
-    "profile_id": "ProfileID",
-    "chromosome": "Chromosome",
-    "start": "Start",
-    "end": "End",
-    "total_copies": "SegmentAbsoluteCN",
-    "minor_copies": "MinorAlleleAbsoluteCN",
-    "loh_status": "LoHStatus",
-}
-"""The ``OmicsAbsoluteCNSegmentsProfile.csv`` column each field of a segment row is read from."""
+class _SegmentReader(_DepMapReader[_SegmentRow], FixedRecordType):
+    """A reader of a release's ``OmicsAbsoluteCNSegmentsProfile.csv``."""
+
+    columns: ClassVar[Mapping[str, str]] = {
+        "profile_id": "ProfileID",
+        "chromosome": "Chromosome",
+        "start": "Start",
+        "end": "End",
+        "total_copies": "SegmentAbsoluteCN",
+        "minor_copies": "MinorAlleleAbsoluteCN",
+        "loh_status": "LoHStatus",
+    }
 
 
 def _segment_from_row(row: _SegmentRow) -> CopyNumberSegment | None:
@@ -665,7 +711,7 @@ def _segment_from_row(row: _SegmentRow) -> CopyNumberSegment | None:
         end=row.end,
         total_copies=row.total_copies,
         minor_copies=row.minor_copies,
-        loss_of_heterozygosity="LOH" in row.loh_status,
+        loss_of_heterozygosity=row.loh_status is not _LohStatus.NONE,
     )
 
 
@@ -678,17 +724,16 @@ class _SignatureRow:
     extra: ExtraColumns = ()
 
 
-_SIGNATURE_COLUMNS: dict[str, str] = {"profile_id": "", "ploidy": "Ploidy"}
-"""The ``OmicsSignaturesProfile.csv`` column each field of a signature row is read from.
+class _SignatureReader(_DepMapReader[_SignatureRow], FixedRecordType):
+    """A reader of a release's ``OmicsSignaturesProfile.csv``, whose profile column has no name."""
 
-The profile identifier column has an empty header.
-"""
+    columns: ClassVar[Mapping[str, str]] = {"profile_id": "", "ploidy": "Ploidy"}
 
 
 def _read_ploidy(signatures: Path, profile_id: str) -> float | None:
     """Read a profile's ploidy from a release's ``OmicsSignaturesProfile.csv``, when it has one."""
-    with _read_table(_SignatureRow, signatures, _SIGNATURE_COLUMNS) as rows:
-        return next((row.ploidy for row in rows if row.profile_id == profile_id), None)
+    with _SignatureReader.from_path(signatures) as reader:
+        return next((row.ploidy for row in reader if row.profile_id == profile_id), None)
 
 
 def read_copy_number(
@@ -722,11 +767,12 @@ def read_copy_number(
     """
     candidates = _dna_profiles(profiles, defaults, model)
     by_profile: dict[str, list[CopyNumberSegment]] = {}
-    for row in _read_table(_SegmentRow, segments, _SEGMENT_COLUMNS):
-        if row.profile_id in candidates:
-            segment = _segment_from_row(row)
-            if segment is not None:
-                by_profile.setdefault(row.profile_id, []).append(segment)
+    with _SegmentReader.from_path(segments) as reader:
+        for row in reader:
+            if row.profile_id in candidates:
+                segment = _segment_from_row(row)
+                if segment is not None:
+                    by_profile.setdefault(row.profile_id, []).append(segment)
     profile_id = next((profile for profile in candidates if profile in by_profile), None)
     if profile_id is None:
         return None

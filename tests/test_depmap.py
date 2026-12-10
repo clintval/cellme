@@ -47,7 +47,7 @@ FLT3_ITD_ROW = MutationRow(
     position=28034117,
     reference="A",
     alternate="AGATCATATTCATATTCTCTGAAATCAACGT",
-    consequence="inframe_insertion",
+    consequence=("inframe_insertion",),
     protein_change="p.D600_L601insHVDFREYEYD",
     gene="FLT3",
     entrez_gene_id=2322,
@@ -96,7 +96,7 @@ def test_mutation_from_row_splits_the_anchor_off_a_deletion() -> None:
             position=935889,
             reference="ACCCG",
             alternate="A",
-            consequence="frameshift_variant",
+            consequence=("frameshift_variant",),
             protein_change="p.A322VfsTer56",
         )
     )
@@ -114,7 +114,9 @@ def test_mutation_from_row_splits_the_anchor_off_a_deletion() -> None:
     [("G", "A", "SNP"), ("GC", "AA", "DNP"), ("GCA", "AAT", "TNP"), ("GCAT", "AATC", "ONP")],
 )
 def test_mutation_from_row_keeps_substitutions_whole(ref: str, alt: str, variant_type: str) -> None:
-    mutation = mutation_from_row(_row(reference=ref, alternate=alt, consequence="missense_variant"))
+    mutation = mutation_from_row(
+        _row(reference=ref, alternate=alt, consequence=("missense_variant",))
+    )
     assert (mutation.start_position, mutation.end_position) == (28034117, 28034116 + len(ref))
     assert (mutation.reference_allele, mutation.variant_allele) == (ref, alt)
     assert mutation.anchor_base is None
@@ -125,19 +127,20 @@ def test_mutation_from_row_keeps_substitutions_whole(ref: str, alt: str, variant
 @pytest.mark.parametrize(
     "consequence, ref, alt, expected",
     [
-        ("stop_gained&frameshift_variant", "G", "T", "Nonsense_Mutation"),
-        ("frameshift_variant&splice_region_variant", "G", "GA", "Frame_Shift_Ins"),
-        ("protein_altering_variant", "GACG", "G", "In_Frame_Del"),
-        ("protein_altering_variant", "GA", "G", "Frame_Shift_Del"),
-        ("protein_altering_variant", "GA", "TC", "Missense_Mutation"),
-        ("coding_sequence_variant", "GA", "G", "Missense_Mutation"),
-        ("splice_donor_variant&intron_variant", "G", "A", "Splice_Site"),
-        ("upstream_gene_variant", "G", "A", "5'Flank"),
-        ("mature_miRNA_variant", "G", "A", "mature_miRNA_variant"),
+        (("stop_gained", "frameshift_variant"), "G", "T", "Nonsense_Mutation"),
+        (("frameshift_variant", "splice_region_variant"), "G", "GA", "Frame_Shift_Ins"),
+        (("protein_altering_variant",), "GACG", "G", "In_Frame_Del"),
+        (("protein_altering_variant",), "GA", "G", "Frame_Shift_Del"),
+        (("protein_altering_variant",), "GA", "TC", "Missense_Mutation"),
+        (("coding_sequence_variant",), "GA", "G", "Missense_Mutation"),
+        (("splice_donor_variant", "intron_variant"), "G", "A", "Splice_Site"),
+        (("upstream_gene_variant",), "G", "A", "5'Flank"),
+        (("mature_miRNA_variant",), "G", "A", "mature_miRNA_variant"),
+        ((), "G", "A", ""),
     ],
 )
 def test_mutation_from_row_maps_vep_consequences_to_maf_classes(
-    consequence: str, ref: str, alt: str, expected: str
+    consequence: tuple[str, ...], ref: str, alt: str, expected: str
 ) -> None:
     row = _row(reference=ref, alternate=alt, consequence=consequence)
     assert mutation_from_row(row).variant_class == expected
@@ -203,6 +206,7 @@ def test_read_models_parses_identifiers(tmp_path: Path) -> None:
                 "CCLEName": "MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
                 "RRID": "CVCL_0064",
                 "OncotreeLineage": "Myeloid",
+                "Sex": "Male",
             },
             {
                 "ModelID": "ACH-003000",
@@ -211,6 +215,7 @@ def test_read_models_parses_identifiers(tmp_path: Path) -> None:
                 "CCLEName": "",
                 "RRID": "",
                 "OncotreeLineage": "",
+                "Sex": "",
             },
         ],
     )
@@ -239,6 +244,37 @@ def test_read_models_strips_padded_identifiers(tmp_path: Path) -> None:
     ]
 
 
+def test_read_models_matches_columns_by_name_in_any_order(tmp_path: Path) -> None:
+    row = {
+        "OncotreeLineage": "Myeloid",
+        "RRID": "CVCL_0064",
+        "CCLEName": "MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
+        "StrippedCellLineName": "MV411",
+        "CellLineName": "MV4-11",
+        "ModelID": "ACH-000045",
+    }
+    assert read_models(_write_csv(tmp_path / "Model.csv", [row])) == [MV411]
+
+
+def test_read_models_treats_no_row_as_a_comment(tmp_path: Path) -> None:
+    row = {
+        "ModelID": "#ACH-9",
+        "CellLineName": "HASH-9",
+        "StrippedCellLineName": "HASH9",
+        "CCLEName": "",
+        "RRID": "",
+        "OncotreeLineage": "",
+    }
+    models = read_models(_write_csv(tmp_path / "Model.csv", [row]))
+    assert [model.model_id for model in models] == ["#ACH-9"]
+
+
+def test_read_models_rejects_a_table_missing_a_column(tmp_path: Path) -> None:
+    row = {"ModelID": "ACH-000045", "CellLineName": "MV4-11", "StrippedCellLineName": "MV411"}
+    with pytest.raises(ValueError, match="CCLEName"):
+        read_models(_write_csv(tmp_path / "Model.csv", [row]))
+
+
 def test_read_mutations_keeps_only_the_model(tmp_path: Path) -> None:
     path = _write_csv(
         tmp_path / "OmicsSomaticMutations.csv",
@@ -262,6 +298,41 @@ def test_read_mutations_reads_an_entrez_gene_id_written_as_a_float(tmp_path: Pat
     )
     (mutation,) = read_mutations(path, MV411)
     assert mutation.entrez_gene_id == 2322
+
+
+def test_read_mutations_reads_padded_and_blank_cells(tmp_path: Path) -> None:
+    row = {
+        **FLT3_ITD_CSV_ROW,
+        "ProteinChange": "  p.D600_L601insHVDFREYEYD ",
+        "EntrezGeneID": "  ",
+        "VepManeSelect": "   ",
+    }
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
+    (mutation,) = read_mutations(path, MV411)
+    assert mutation.protein_change == "D600_L601insHVDFREYEYD"
+    assert mutation.entrez_gene_id is None
+    assert mutation.refseq_mrna_id is None
+
+
+def test_read_mutations_reads_the_consequence_terms_in_order(tmp_path: Path) -> None:
+    row = {**FLT3_ITD_CSV_ROW, "VariantInfo": "stop_gained&frameshift_variant", "Alt": "T"}
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
+    (mutation,) = read_mutations(path, MV411)
+    assert mutation.variant_class == "Nonsense_Mutation"
+
+
+def test_read_mutations_rejects_a_fractional_entrez_gene_id(tmp_path: Path) -> None:
+    row = {**FLT3_ITD_CSV_ROW, "EntrezGeneID": "2322.7"}
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
+    with pytest.raises(ValueError, match="entrez_gene_id"):
+        read_mutations(path, MV411)
+
+
+def test_read_mutations_rejects_a_malformed_cell_in_another_models_row(tmp_path: Path) -> None:
+    other = {**FLT3_ITD_CSV_ROW, "ModelID": "ACH-000362", "Pos": "not-a-position"}
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [FLT3_ITD_CSV_ROW, other])
+    with pytest.raises(ValueError, match="position"):
+        read_mutations(path, MV411)
 
 
 def test_read_mutations_rejects_a_model_without_calls(tmp_path: Path) -> None:
@@ -358,6 +429,7 @@ def _segment_row(profile: str, total: str, minor: str = "2.0", loh: str = "") ->
         "SegmentAbsoluteCN": total,
         "MinorAlleleAbsoluteCN": minor,
         "LoHStatus": loh,
+        "NumProbes": "40",
     }
 
 
@@ -366,13 +438,16 @@ def _copy_number_tables(
 ) -> dict[str, Path]:
     """Write a release's copy-number tables for MV4-11 with a default exome and a second genome."""
     profiles = [
-        {"ProfileID": "PR-exome", "ModelID": MV411.model_id, "Datatype": "wes"},
-        {"ProfileID": "PR-genome", "ModelID": MV411.model_id, "Datatype": "wgs"},
-        {"ProfileID": "PR-rna", "ModelID": MV411.model_id, "Datatype": "rna"},
-        {"ProfileID": "PR-other", "ModelID": MOLM13.model_id, "Datatype": "wgs"},
+        {"ProfileID": "PR-exome", "ModelID": MV411.model_id, "Datatype": "wes", "Stranded": ""},
+        {"ProfileID": "PR-genome", "ModelID": MV411.model_id, "Datatype": "wgs", "Stranded": ""},
+        {"ProfileID": "PR-rna", "ModelID": MV411.model_id, "Datatype": "rna", "Stranded": "yes"},
+        {"ProfileID": "PR-other", "ModelID": MOLM13.model_id, "Datatype": "wgs", "Stranded": ""},
     ]
     defaults = [{"ModelID": MV411.model_id, "ProfileID": "PR-exome", "ProfileType": "dna"}]
-    signatures = [{"": "PR-exome", "Ploidy": ploidy}, {"": "PR-genome", "Ploidy": "2.1"}]
+    signatures = [
+        {"": "PR-exome", "Ploidy": ploidy, "MSIScore": "0.1"},
+        {"": "PR-genome", "Ploidy": "2.1", "MSIScore": "0.2"},
+    ]
     return {
         "profiles": _write_csv(tmp_path / "profiles.csv", profiles),
         "defaults": _write_csv(tmp_path / "defaults.csv", defaults),
@@ -418,3 +493,26 @@ def test_read_copy_number_derives_a_missing_ploidy_from_the_segments(tmp_path: P
 def test_read_copy_number_is_none_without_segments(tmp_path: Path) -> None:
     tables = _copy_number_tables(tmp_path, [_segment_row("PR-other", "9.0")])
     assert read_copy_number(**tables, model=MV411) is None
+
+
+@pytest.mark.parametrize(
+    "status, loh",
+    [
+        ("", False),
+        ("LOH", True),
+        ("COPY-NEUTRAL LOH", True),
+        ("WHOLE ARM LOH", True),
+        ("WHOLE ARM COPY-NEUTRAL LOH", True),
+    ],
+)
+def test_read_copy_number_reads_every_loh_status(tmp_path: Path, status: str, loh: bool) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0", "0.0", status)])
+    profile = read_copy_number(**tables, model=MV411)
+    assert profile is not None
+    assert profile.segments[0].loss_of_heterozygosity is loh
+
+
+def test_read_copy_number_rejects_an_unknown_loh_status(tmp_path: Path) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0", "0.0", "loh")])
+    with pytest.raises(ValueError, match="loh_status"):
+        read_copy_number(**tables, model=MV411)
