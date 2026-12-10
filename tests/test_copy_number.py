@@ -31,9 +31,11 @@ def test_event_classifies_a_segment_against_the_baseline(
 
 
 @pytest.mark.parametrize(
-    ("copies", "expected"), [(2.49, 2), (2.5, 3), (3.5, 4), (0.4, 0), (4.0, 4)]
+    ("copies", "expected"), [(2.49, 2), (2.5, 3), (3.5, 4), (0.4, 0), (4.0, 4), (10.498, 11)]
 )
-def test_whole_copies_rounds_halves_up(copies: float, expected: int) -> None:
+def test_whole_copies_rounds_halves_up_at_the_written_precision(
+    copies: float, expected: int
+) -> None:
     assert whole_copies(copies) == expected
 
 
@@ -44,7 +46,7 @@ def test_profile_calls_alterations_against_its_rounded_ploidy() -> None:
     assert profile.alterations() == [(loss, CopyNumberEvent.DEL), (gain, CopyNumberEvent.DUP)]
 
 
-@pytest.mark.parametrize(("ploidy", "expected"), [(2.5, 3), (3.5, 4), (3.49, 3)])
+@pytest.mark.parametrize(("ploidy", "expected"), [(2.5, 3), (3.5, 4), (3.49, 3), (3.49695, 4)])
 def test_profile_rounds_a_half_ploidy_up_whether_odd_or_even(ploidy: float, expected: int) -> None:
     assert CopyNumberProfile("PR-1", ploidy, ()).baseline == expected
 

@@ -4,10 +4,16 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
+COPY_NUMBER_DECIMALS: int = 2
+"""The decimal places an absolute copy number or ploidy is written with."""
+
 
 def whole_copies(copies: float) -> int:
     """
     Round an absolute copy number to the nearest whole copy, rounding halves up.
+
+    The copy number is first rounded to :data:`COPY_NUMBER_DECIMALS` places, as it
+    is written, so a written 3.50 is always 4 whole copies.
 
     Args:
         copies: The absolute copy number.
@@ -15,16 +21,17 @@ def whole_copies(copies: float) -> int:
     Returns:
         The whole copy number, so that 2.5 copies becomes 3 and 3.5 copies becomes 4.
     """
-    return math.floor(copies + 0.5)
+    return math.floor(round(copies, COPY_NUMBER_DECIMALS) + 0.5)
 
 
 class CopyNumberEvent(StrEnum):
     """
     The kind of copy-number alteration a segment carries against the cell line's baseline.
 
-    ``DEL`` is a segment with fewer copies than the baseline and ``DUP`` one with
-    more. ``CNV`` is a segment at the baseline copy number that has lost
-    heterozygosity, where one parental haplotype was lost and the other gained.
+    A segment with fewer copies than the baseline is a ``DEL`` and one with more
+    is a ``DUP``. A segment at the baseline copy number that has lost
+    heterozygosity, where one parental haplotype was lost and the other gained,
+    is a ``CNV``.
     """
 
     DEL = "DEL"
