@@ -16,9 +16,12 @@ from cellme.cbioportal import resolve_sample
 from cellme.cellosaurus import CellosaurusClient
 from cellme.cellosaurus import CellosaurusUnavailableError
 from cellme.cellosaurus import check_known_variants
+from cellme.copy_number import CopyNumberProfile
 from cellme.depmap import DEPMAP_24Q4
+from cellme.depmap import DepMapModel
 from cellme.depmap import DepMapRelease
 from cellme.depmap import fetch_release_file
+from cellme.depmap import read_copy_number
 from cellme.depmap import read_models
 from cellme.depmap import read_mutations
 from cellme.depmap import resolve_model
@@ -27,12 +30,14 @@ from cellme.sources import SourceOptionError
 from cellme.sources import SourceUnavailableError
 from cellme.vcf import TrackContext
 from cellme.vcf import VcfRecord
+from cellme.vcf import build_copy_number_records
 from cellme.vcf import build_header
 from cellme.vcf import build_records
 from cellme.vcf import make_anchor_base
 from cellme.vcf import make_lifter
 from cellme.vcf import make_reference_contig_map
 from cellme.vcf import make_reference_lookup
+from cellme.vcf import sort_records
 from cellme.vcf import write_vcf
 
 logger = logging.getLogger("cellme")
@@ -69,10 +74,38 @@ def _ccle_rrid(sample_id: str, session: requests.Session) -> str | None:
     return next((model.rrid for model in read_models(path) if model.ccle_name == sample_id), None)
 
 
+def _load_copy_number(
+    release: DepMapRelease, model: DepMapModel, session: requests.Session
+) -> CopyNumberProfile | None:
+    """Read a DepMap model's copy-number profile from the cached release, when it has one."""
+    files = release.copy_number
+    if files is None:
+        logger.warning(f"{release.label} has no copy-number files pinned; writing no segments")
+        return None
+    profile = read_copy_number(
+        profiles=fetch_release_file(release, files.profiles, session=session),
+        defaults=fetch_release_file(release, files.default_profiles, session=session),
+        segments=fetch_release_file(release, files.segments, session=session),
+        signatures=fetch_release_file(release, files.signatures, session=session),
+        model=model,
+    )
+    if profile is None:
+        logger.warning(
+            f"{release.label} has no absolute copy number for {model.cell_line_name!r}; "
+            "writing no copy-number records"
+        )
+        return None
+    logger.info(
+        f"Read {len(profile.segments)} copy-number segments from profile "
+        f"{profile.profile_id!r} at ploidy {profile.ploidy:.2f}"
+    )
+    return profile
+
+
 def _load_depmap(
-    query: str, source: Source, build: GenomeBuild, session: requests.Session
-) -> tuple[TrackContext, list[Mutation], str | None]:
-    """Resolve a query to a DepMap model and read its mutations from the cached release."""
+    query: str, source: Source, build: GenomeBuild, session: requests.Session, *, copy_number: bool
+) -> tuple[TrackContext, list[Mutation], str | None, CopyNumberProfile | None]:
+    """Resolve a query to a DepMap model and read its calls from the cached release."""
     release = _DEPMAP_RELEASES[source]
     models = read_models(fetch_release_file(release, release.models, session=session))
     model = resolve_model(query, models)
@@ -87,7 +120,8 @@ def _load_depmap(
         target_build=build,
         citation=release.citation,
     )
-    return context, mutations, model.rrid
+    profile = _load_copy_number(release, model, session) if copy_number else None
+    return context, mutations, model.rrid, profile
 
 
 def _check_cellosaurus(
@@ -118,18 +152,19 @@ def truth_track(
     reference: Path | None = None,
     output: Path | None = None,
     study: str | None = None,
+    copy_number: bool = True,
     raise_on_liftover_fails: bool = False,
     skip_ref_mismatch: bool = False,
     skip_cellosaurus_check: bool = False,
 ) -> None:
     """
-    Write a truth-track VCF of a human cell line's known somatic mutations.
+    Write a truth-track VCF of a human cell line's known mutations and copy number.
 
     The query is resolved to a cell line in the chosen mutation source, its
     somatic mutations are read, and each is written as a VCF record on the
     requested genome build. With the default ``depmap_24q4`` source the mutations
     come from the DepMap Public 24Q4 release on hg38 (GRCh38), whose release files
-    (about 340 MB) are downloaded on first use and cached under
+    (about 375 MB) are downloaded on first use and cached under
     ``$XDG_CACHE_HOME/cellme/depmap`` (``~/.cache/cellme/depmap`` by default).
     With ``ccle_2019`` they come from the Cancer Cell Line Encyclopedia study
     ``ccle_broad_2019`` on cBioPortal, on hg19 (GRCh37). DepMap's newer calls
@@ -139,6 +174,20 @@ def truth_track(
     Every source is cached under ``$XDG_CACHE_HOME/cellme``, so a cell line that
     was built once can be rebuilt offline. The cBioPortal cache is cleared
     whenever cBioPortal reports that the study was re-imported.
+
+    The ``depmap_24q4`` source also writes the cell line's copy-number
+    alterations, from DepMap's absolute copy-number segments, as symbolic-allele
+    records in the same VCF. Gains and losses are called against the cell line's
+    own baseline, its ploidy rounded to a whole copy, so a segment at three
+    copies is a loss in a tetraploid line. A segment with fewer copies than the
+    baseline is written as ``<DEL>``, one with more as ``<DUP>``, and one at the
+    baseline that has lost heterozygosity as ``<CNV>``. A segment at the baseline
+    that keeps both parental haplotypes is not written. Each record carries its
+    absolute copy number in ``CN``, the minor haplotype's copies in ``MINOR_CN``,
+    and the ``LOH`` flag. When a segment is lifted to another build, an end
+    that has no counterpart there moves inward to the nearest position that
+    lifts. Pass ``--no-copy-number`` to write the mutations alone.
+    The ``ccle_2019`` source has no copy-number segments.
 
     After the records are built they are compared with the variants Cellosaurus
     curates from the literature for the cell line. A warning is logged for every
@@ -190,6 +239,9 @@ def truth_track(
         output: Output VCF path. Writes to standard output when omitted.
         study: cBioPortal study identifier to query in place of ccle_broad_2019.
             Only valid with the ccle_2019 source.
+        copy_number: Write the cell line's copy-number alterations as <DEL>, <DUP>
+            and <CNV> records next to its mutations. Only the DepMap sources have
+            them.
         raise_on_liftover_fails: Abort the run on a variant that cannot be lifted
             to the target build instead of dropping it with a warning.
         skip_ref_mismatch: Drop and warn on a record whose REF allele does not
@@ -202,12 +254,15 @@ def truth_track(
         raise SourceOptionError(f"--study only applies to --source {Source.ccle_2019}.")
     with requests.Session() as session:
         session.headers["User-Agent"] = f"cellme/{__version__}"
+        profile: CopyNumberProfile | None = None
         if source is Source.ccle_2019:
             context, mutations, rrid = _load_cbioportal(
                 query, study or DEFAULT_STUDY, build, session
             )
         else:
-            context, mutations, rrid = _load_depmap(query, source, build, session)
+            context, mutations, rrid, profile = _load_depmap(
+                query, source, build, session, copy_number=copy_number
+            )
     logger.info(f"Fetched {len(mutations)} mutations for {context.sample_id!r}")
 
     lift_position = make_lifter(context.source_build, build)
@@ -230,7 +285,24 @@ def truth_track(
         with requests.Session() as session:
             session.headers["User-Agent"] = f"cellme/{__version__}"
             _check_cellosaurus(records, context, rrid, session)
+    if profile is not None:
+        segments, unplaced = build_copy_number_records(
+            profile,
+            context,
+            lift_position=lift_position,
+            anchor_base=anchor_base,
+            raise_on_liftover_fails=raise_on_liftover_fails,
+        )
+        if unplaced:
+            logger.warning(f"Dropped {unplaced} copy-number segments while building {str(build)!r}")
+        logger.info(
+            f"Built {len(segments)} copy-number records against a baseline of "
+            f"{profile.baseline} copies"
+        )
+        records = sort_records([*records, *segments], build)
     contig_map = make_reference_contig_map(reference) if reference is not None else None
-    header = build_header(context, __version__, contig_style=contig_style, reference=reference)
+    header = build_header(
+        context, __version__, contig_style=contig_style, reference=reference, copy_number=profile
+    )
     write_vcf(records, header, output, contig_style=contig_style, contig_map=contig_map)
     logger.info(f"Wrote {len(records)} records for {context.cell_line!r} on {str(build)!r}")

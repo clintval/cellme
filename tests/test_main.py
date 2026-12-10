@@ -12,6 +12,8 @@ from pytest import MonkeyPatch
 from cellme import __version__
 from cellme import main
 from cellme.cbioportal import Mutation
+from cellme.copy_number import CopyNumberProfile
+from cellme.copy_number import CopyNumberSegment
 from cellme.depmap import DepMapModel
 
 SAMPLE_ID = "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE"
@@ -270,12 +272,15 @@ def test_cli_writes_records_when_reference_matches(
         assert [record.info["GENE"] for record in vcf] == ["TP53"]
 
 
-def _patch_depmap(monkeypatch: MonkeyPatch, mutation: Mutation) -> None:
-    """Stub the DepMap release so the CLI runs offline against one model and mutation."""
+def _patch_depmap(
+    monkeypatch: MonkeyPatch, mutation: Mutation, profile: CopyNumberProfile | None = None
+) -> None:
+    """Stub the DepMap release so the CLI runs offline against one model and its calls."""
     model = DepMapModel("ACH-000045", "MV4-11", "MV411", None, "CVCL_0064", "Myeloid")
     monkeypatch.setattr("cellme.tools.truth_track.fetch_release_file", lambda *_a, **_k: Path())
     monkeypatch.setattr("cellme.tools.truth_track.read_models", lambda _path: [model])
     monkeypatch.setattr("cellme.tools.truth_track.read_mutations", lambda *_a: [mutation])
+    monkeypatch.setattr("cellme.tools.truth_track.read_copy_number", lambda **_k: profile)
 
 
 def test_cli_help_lists_the_source_flag(
@@ -400,3 +405,64 @@ def test_cli_skips_the_cellosaurus_check_with_flag(
     main.run()
     assert cellosaurus_checks == []
     assert output.exists()
+
+
+def _flt3_itd() -> Mutation:
+    return Mutation(
+        gene="FLT3",
+        entrez_gene_id=2322,
+        chromosome="13",
+        start_position=28034117,
+        end_position=28034118,
+        reference_allele="-",
+        variant_allele="GAT",
+        protein_change="D600_L601insX",
+        variant_class="In_Frame_Ins",
+        variant_type="INS",
+        ncbi_build="GRCh38",
+        refseq_mrna_id=None,
+        protein_pos_start=600,
+        protein_pos_end=601,
+        anchor_base="A",
+    )
+
+
+_TRISOMY_8 = CopyNumberProfile(
+    "PR-mv411",
+    2.1,
+    (
+        CopyNumberSegment("8", 200001, 145000000, 3.0, 1.0, False),
+        CopyNumberSegment("13", 18000001, 114000000, 2.0, 1.0, False),
+    ),
+)
+
+
+def test_cli_writes_copy_number_alterations_next_to_the_mutations(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A DepMap source writes each altered segment as a symbolic record in contig order."""
+    _patch_depmap(monkeypatch, _flt3_itd(), _TRISOMY_8)
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr("sys.argv", ["cellme", "MV4-11", "--output", str(output)])
+    main.run()
+    with pysam.VariantFile(str(output)) as vcf:
+        assert "##cellme_copyNumberBaseline=2" in str(vcf.header)
+        gain, insertion = list(vcf)
+    assert (gain.contig, gain.pos, gain.stop, gain.alts) == ("chr8", 200000, 145000000, ("<DUP>",))
+    assert (gain.info["CN"], gain.info["CN_BASELINE"]) == (3.0, 2)
+    assert insertion.info["GENE"] == "FLT3"
+
+
+def test_cli_no_copy_number_writes_the_mutations_alone(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """--no-copy-number should leave the segments, and their meta-lines, out of the track."""
+    _patch_depmap(monkeypatch, _flt3_itd(), _TRISOMY_8)
+    output = tmp_path / "out.vcf"
+    monkeypatch.setattr(
+        "sys.argv", ["cellme", "MV4-11", "--no-copy-number", "--output", str(output)]
+    )
+    main.run()
+    with pysam.VariantFile(str(output)) as vcf:
+        assert "cellme_copyNumberProfile" not in str(vcf.header)
+        assert [record.info["GENE"] for record in vcf] == ["FLT3"]

@@ -9,6 +9,9 @@ import pytest
 from cellme.builds import ContigStyle
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import Mutation
+from cellme.copy_number import CopyNumberEvent
+from cellme.copy_number import CopyNumberProfile
+from cellme.copy_number import CopyNumberSegment
 from cellme.vcf import INFO_FIELDS
 from cellme.vcf import LiftedCoordinate
 from cellme.vcf import LiftoverError
@@ -17,6 +20,8 @@ from cellme.vcf import ReferenceMismatchError
 from cellme.vcf import TrackContext
 from cellme.vcf import VcfRecord
 from cellme.vcf import _percent_encode_info_value
+from cellme.vcf import build_copy_number_record
+from cellme.vcf import build_copy_number_records
 from cellme.vcf import build_header
 from cellme.vcf import build_record
 from cellme.vcf import build_records
@@ -795,3 +800,135 @@ def test_written_vcf_has_no_whitespace_in_info(tmp_path: Path) -> None:
             continue
         info_field = line.split("\t")[7]
         assert " " not in info_field, f"whitespace found in INFO: {info_field}"
+
+
+LOSS = CopyNumberSegment("17", 443423, 10309479, 3.0, 1.0, False)
+NEUTRAL = CopyNumberSegment("17", 10390201, 20865761, 4.0, 2.0, False)
+NEUTRAL_LOH = CopyNumberSegment("9", 15174766, 32450162, 4.0, 0.0, True)
+GAIN = CopyNumberSegment("17", 40416626, 78439467, 5.0, None, False)
+TETRAPLOID = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, NEUTRAL, LOSS, NEUTRAL_LOH))
+
+
+def test_copy_number_record_is_a_symbolic_allele_anchored_before_the_segment() -> None:
+    record = build_copy_number_record(
+        LOSS,
+        CopyNumberEvent.DEL,
+        TETRAPLOID,
+        SAME_BUILD_CONTEXT,
+        lift_position=None,
+        anchor_base=None,
+    )
+    assert (record.contig, record.position, record.end) == ("17", 443422, 10309479)
+    assert (record.reference_allele, record.alternate_allele) == ("N", "<DEL>")
+    assert record.info == {
+        "SVTYPE": "DEL",
+        "IMPRECISE": True,
+        "CN": 3.0,
+        "MINOR_CN": 1.0,
+        "CN_BASELINE": 4,
+        "PLOIDY": 4.24,
+        "CELL_LINE": "MOLT4",
+        "SAMPLE_ID": "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
+        "SOURCE": "cBioPortal CCLE ccle_broad_2019",
+        "ORIGINAL_BUILD": "GRCh37",
+        "ANCHOR": "placeholder",
+    }
+
+
+def test_copy_number_record_reads_its_anchor_from_the_reference_and_flags_loh() -> None:
+    record = build_copy_number_record(
+        NEUTRAL_LOH,
+        CopyNumberEvent.CNV,
+        TETRAPLOID,
+        SAME_BUILD_CONTEXT,
+        lift_position=None,
+        anchor_base=lambda _chromosome, _position: "C",
+    )
+    assert (record.reference_allele, record.alternate_allele) == ("C", "<CNV>")
+    assert record.info["ANCHOR"] == "reference"
+    assert record.info["LOH"] is True
+    assert record.info["MINOR_CN"] == 0.0
+
+
+def test_copy_number_record_lifts_both_ends_and_keeps_the_source_locus() -> None:
+    record = build_copy_number_record(
+        GAIN, CopyNumberEvent.DUP, TETRAPLOID, CONTEXT, lift_position=add_offset, anchor_base=None
+    )
+    assert (record.position, record.end) == (40516625, 78539467)
+    assert record.info["ORIGINAL_LOCUS"] == "chr17:40416626-78439467"
+    assert record.info["LIFTED"] is True
+    assert "MINOR_CN" not in record.info
+
+
+def test_copy_number_record_moves_an_unliftable_end_inward() -> None:
+    def lift_inside_only(chromosome: str, position: int) -> LiftedCoordinate | None:
+        return add_offset(chromosome, position) if 40420000 <= position <= 78430000 else None
+
+    record = build_copy_number_record(
+        GAIN,
+        CopyNumberEvent.DUP,
+        TETRAPLOID,
+        CONTEXT,
+        lift_position=lift_inside_only,
+        anchor_base=None,
+    )
+    assert (record.position, record.end) == (40520625, 78529467)
+    assert record.info["ORIGINAL_LOCUS"] == "chr17:40416626-78439467"
+
+
+def test_copy_number_records_keep_only_alterations_in_contig_order() -> None:
+    records, dropped = build_copy_number_records(
+        TETRAPLOID, SAME_BUILD_CONTEXT, lift_position=None, anchor_base=None
+    )
+    assert dropped == 0
+    assert [(record.contig, record.alternate_allele) for record in records] == [
+        ("9", "<CNV>"),
+        ("17", "<DEL>"),
+        ("17", "<DUP>"),
+    ]
+
+
+def test_copy_number_records_drop_a_segment_that_does_not_lift(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def lift_chromosome_9_only(chromosome: str, position: int) -> LiftedCoordinate | None:
+        return add_offset(chromosome, position) if chromosome == "9" else None
+
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            TETRAPLOID, CONTEXT, lift_position=lift_chromosome_9_only, anchor_base=None
+        )
+    assert ([record.contig for record in records], dropped) == (["9"], 2)
+    assert "chr17:443423-10309479" in caplog.text
+    with pytest.raises(LiftoverError, match="copy-number segment"):
+        build_copy_number_records(
+            TETRAPLOID,
+            CONTEXT,
+            lift_position=minus_lifter(100_000_000),
+            anchor_base=None,
+            raise_on_liftover_fails=True,
+        )
+
+
+def test_header_declares_the_copy_number_alleles_and_profile() -> None:
+    header_text = str(build_header(SAME_BUILD_CONTEXT, "0.1.0", copy_number=TETRAPLOID))
+    for allele in ("DEL", "DUP", "CNV"):
+        assert f"##ALT=<ID={allele}," in header_text
+    assert "##cellme_copyNumberProfile=PR-JIWarm" in header_text
+    assert "##cellme_ploidy=4.24" in header_text
+    assert "##cellme_copyNumberBaseline=4" in header_text
+    assert "cellme_ploidy" not in str(build_header(SAME_BUILD_CONTEXT, "0.1.0"))
+
+
+def test_written_copy_number_record_spans_to_its_end(tmp_path: Path) -> None:
+    records, _ = build_copy_number_records(
+        TETRAPLOID, SAME_BUILD_CONTEXT, lift_position=None, anchor_base=None
+    )
+    output = tmp_path / "out.vcf.gz"
+    header = build_header(SAME_BUILD_CONTEXT, "0.1.0", copy_number=TETRAPLOID)
+    write_vcf(records, header, output)
+    with pysam.VariantFile(str(output)) as vcf:
+        (loss,) = list(vcf.fetch("chr17", 7_661_778, 7_687_550))
+    assert (loss.pos, loss.stop, loss.alts) == (443422, 10309479, ("<DEL>",))
+    assert (loss.info["SVTYPE"], loss.info["CN"], loss.info["MINOR_CN"]) == ("DEL", 3.0, 1.0)
+    assert loss.info["IMPRECISE"] is True

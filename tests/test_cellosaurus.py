@@ -13,6 +13,7 @@ from cellme.cellosaurus import _parse_entry
 from cellme.cellosaurus import check_known_variants
 from cellme.cellosaurus import is_called
 from cellme.cellosaurus import protein_changes_match
+from cellme.vcf import InfoValue
 from cellme.vcf import VcfRecord
 
 
@@ -61,7 +62,7 @@ TP53_WILD_TYPE = _variation("Mutation", ["TP53"], "-", **{"mutation-type": "None
 
 
 def _record(gene: str, protein_change: str | None = None) -> VcfRecord:
-    info: dict[str, str | int | bool] = {"GENE": gene}
+    info: dict[str, InfoValue] = {"GENE": gene}
     if protein_change is not None:
         info["PROTEIN_CHANGE"] = protein_change
     return VcfRecord("13", 1, None, "A", "AT", info)

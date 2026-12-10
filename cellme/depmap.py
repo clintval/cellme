@@ -1,4 +1,4 @@
-"""Reader for DepMap Public releases of cell line models and their somatic mutation calls."""
+"""Reader for DepMap Public releases of cell line models, mutation calls, and copy number."""
 
 import csv
 import hashlib
@@ -17,6 +17,9 @@ from cellme.cbioportal import CellLineError
 from cellme.cbioportal import CellLineNotFoundError
 from cellme.cbioportal import Mutation
 from cellme.cbioportal import normalize_cell_line
+from cellme.copy_number import CopyNumberProfile
+from cellme.copy_number import CopyNumberSegment
+from cellme.copy_number import mean_copies
 from cellme.sources import SourceUnavailableError
 
 logger = logging.getLogger("cellme")
@@ -86,13 +89,31 @@ class FigshareFile:
 
 
 @dataclass(frozen=True)
+class CopyNumberFiles:
+    """The files of a DepMap release that together give a model's absolute copy number."""
+
+    profiles: FigshareFile
+    """The table of sequencing profiles, which maps each profile to its model and data type."""
+
+    default_profiles: FigshareFile
+    """The table naming the profile DepMap prefers for each model."""
+
+    segments: FigshareFile
+    """The table of absolute copy-number segments per profile."""
+
+    signatures: FigshareFile
+    """The table of genomic signatures per profile, which holds the ploidy."""
+
+
+@dataclass(frozen=True)
 class DepMapRelease:
-    """A DepMap Public release and the two files cellme reads from it."""
+    """A DepMap Public release and the files cellme reads from it."""
 
     name: str
     doi: str
     models: FigshareFile
     mutations: FigshareFile
+    copy_number: CopyNumberFiles | None = None
 
     @property
     def label(self) -> str:
@@ -111,6 +132,18 @@ DEPMAP_24Q4: DepMapRelease = DepMapRelease(
     models=FigshareFile("Model.csv", 51065297, "675210d17675f3517b0ce39a3c274f16"),
     mutations=FigshareFile(
         "OmicsSomaticMutations.csv", 51065732, "7bdba347a1602fe96d5654a74d6e52f1"
+    ),
+    copy_number=CopyNumberFiles(
+        profiles=FigshareFile("OmicsProfiles.csv", 51065723, "7195088a5fc41eddb3f896c6e984a992"),
+        default_profiles=FigshareFile(
+            "OmicsDefaultModelProfiles.csv", 51065339, "4d342a03701c0a4c0742fedb56c1de40"
+        ),
+        segments=FigshareFile(
+            "OmicsAbsoluteCNSegmentsProfile.csv", 51065321, "e5d3a4425a3ce6d77c42ca75cd13b71b"
+        ),
+        signatures=FigshareFile(
+            "OmicsSignaturesProfile.csv", 51065729, "94f8afe88b5a896126b4f122d836bb44"
+        ),
     ),
 )
 """DepMap Public 24Q4, the newest release mirrored on figshare."""
@@ -446,3 +479,122 @@ def read_mutations(path: Path, model: DepMapModel) -> list[Mutation]:
             "mutation calls in this release."
         )
     return mutations
+
+
+_DNA_DATATYPES: tuple[str, ...] = ("wgs", "wes")
+"""The profile data types copy number is called from, most trusted first."""
+
+
+def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[str]:
+    """
+    List a model's DNA sequencing profiles, most preferred first.
+
+    The profile DepMap names as the model's default comes first, then whole-genome
+    before whole-exome profiles, then profile identifier order.
+
+    Args:
+        profiles: The path to the release's ``OmicsProfiles.csv``.
+        defaults: The path to the release's ``OmicsDefaultModelProfiles.csv``.
+        model: The model to list profiles for.
+
+    Returns:
+        The identifiers of the model's DNA profiles in preference order.
+    """
+    with defaults.open(newline="") as handle:
+        preferred = {
+            row["ProfileID"] for row in csv.DictReader(handle) if row["ModelID"] == model.model_id
+        }
+    with profiles.open(newline="") as handle:
+        datatypes = {
+            row["ProfileID"]: row["Datatype"]
+            for row in csv.DictReader(handle)
+            if row["ModelID"] == model.model_id and row["Datatype"] in _DNA_DATATYPES
+        }
+    return sorted(
+        datatypes,
+        key=lambda profile: (
+            profile not in preferred,
+            _DNA_DATATYPES.index(datatypes[profile]),
+            profile,
+        ),
+    )
+
+
+def _segment_from_row(row: dict[str, str]) -> CopyNumberSegment | None:
+    """Decode one absolute copy-number segment, or None when it has no copy number."""
+    total = _optional(row["SegmentAbsoluteCN"])
+    if total is None:
+        return None
+    minor = _optional(row["MinorAlleleAbsoluteCN"])
+    return CopyNumberSegment(
+        chromosome=row["Chromosome"].removeprefix("chr"),
+        start=int(row["Start"]),
+        end=int(row["End"]),
+        total_copies=float(total),
+        minor_copies=None if minor is None else float(minor),
+        loss_of_heterozygosity="LOH" in row["LoHStatus"],
+    )
+
+
+def _read_ploidy(signatures: Path, profile_id: str) -> float | None:
+    """Read a profile's ploidy from a release's ``OmicsSignaturesProfile.csv``, when it has one."""
+    with signatures.open(newline="") as handle:
+        reader = csv.reader(handle)
+        ploidy_column = next(reader).index("Ploidy")
+        for row in reader:
+            if row[0] == profile_id:
+                ploidy = _optional(row[ploidy_column])
+                return None if ploidy is None else float(ploidy)
+    return None
+
+
+def read_copy_number(
+    *,
+    profiles: Path,
+    defaults: Path,
+    segments: Path,
+    signatures: Path,
+    model: DepMapModel,
+) -> CopyNumberProfile | None:
+    """
+    Read the absolute copy-number profile of one model from a release's tables.
+
+    A model may have several DNA sequencing profiles, and DepMap publishes
+    absolute copy number only for those its caller could fit. The most preferred
+    profile that has segments is read: the model's default profile, then a
+    whole-genome before a whole-exome profile. The ploidy comes from the profile's
+    genomic signatures, falling back to the length-weighted mean copy number of
+    its segments.
+
+    Args:
+        profiles: The path to the release's ``OmicsProfiles.csv``.
+        defaults: The path to the release's ``OmicsDefaultModelProfiles.csv``.
+        segments: The path to the release's ``OmicsAbsoluteCNSegmentsProfile.csv``.
+        signatures: The path to the release's ``OmicsSignaturesProfile.csv``.
+        model: The model to read copy number for.
+
+    Returns:
+        The model's copy-number profile, or None when the release has no absolute
+        copy number for any of the model's profiles.
+    """
+    candidates = _dna_profiles(profiles, defaults, model)
+    by_profile: dict[str, list[CopyNumberSegment]] = {}
+    with segments.open(newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader)
+        profile_column = header.index("ProfileID")
+        for row in reader:
+            if row[profile_column] in candidates:
+                segment = _segment_from_row(dict(zip(header, row, strict=True)))
+                if segment is not None:
+                    by_profile.setdefault(row[profile_column], []).append(segment)
+    profile_id = next((profile for profile in candidates if profile in by_profile), None)
+    if profile_id is None:
+        return None
+    found = tuple(by_profile[profile_id])
+    ploidy = _read_ploidy(signatures, profile_id)
+    return CopyNumberProfile(
+        profile_id=profile_id,
+        ploidy=mean_copies(found) if ploidy is None else ploidy,
+        segments=found,
+    )

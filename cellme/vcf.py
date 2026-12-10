@@ -16,6 +16,9 @@ from cellme.builds import contig_order
 from cellme.builds import contigs_for
 from cellme.builds import styled_contig
 from cellme.cbioportal import Mutation
+from cellme.copy_number import CopyNumberEvent
+from cellme.copy_number import CopyNumberProfile
+from cellme.copy_number import CopyNumberSegment
 
 logger = logging.getLogger("cellme")
 
@@ -113,7 +116,7 @@ ReferenceLookup = Callable[[str, int, int], str]
 _DASH: str = "-"
 """The MAF sentinel for the absent allele of an insertion or deletion."""
 
-InfoValue = str | int | bool
+InfoValue = str | int | float | bool
 """The value types cellme writes into a VCF INFO field."""
 
 
@@ -263,9 +266,33 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "ANCHOR",
         "1",
         "String",
-        "Provenance of the indel anchor base: reference (from --reference), "
-        "source (reported by the mutation source), or placeholder (N)",
+        "Provenance of the anchor base of an indel or copy-number record: reference "
+        "(from --reference), source (reported by the mutation source), or placeholder (N)",
     ),
+    InfoField("END", "1", "Integer", "End position of the copy-number segment"),
+    InfoField(
+        "SVTYPE",
+        "1",
+        "String",
+        "Copy-number alteration against CN_BASELINE: DEL for fewer copies, DUP for more, "
+        "or CNV for the baseline copy number with loss of heterozygosity",
+    ),
+    InfoField("IMPRECISE", "0", "Flag", "Segment boundaries are approximate"),
+    InfoField("CN", "1", "Float", "Absolute total copy number of the segment"),
+    InfoField(
+        "MINOR_CN",
+        "1",
+        "Float",
+        "Absolute copy number of the less abundant parental haplotype of the segment",
+    ),
+    InfoField("LOH", "0", "Flag", "Segment has lost heterozygosity"),
+    InfoField(
+        "CN_BASELINE",
+        "1",
+        "Integer",
+        "Copy number DEL and DUP are called against: the cell line ploidy rounded to a whole copy",
+    ),
+    InfoField("PLOIDY", "1", "Float", "Mean absolute copy number across the cell line genome"),
 )
 """The complete, ordered INFO schema emitted by cellme."""
 
@@ -294,6 +321,8 @@ class VcfRecord:
     reference_allele: str
     alternate_allele: str
     info: dict[str, InfoValue]
+    end: int | None = None
+    """The 1-based last position of a symbolic allele, or None to end at the REF allele."""
 
 
 def _identifier(mutation: Mutation) -> str | None:
@@ -693,6 +722,228 @@ def build_records(
     return records, dropped
 
 
+def _segment_locus(segment: CopyNumberSegment) -> str:
+    """Format a copy-number segment's source span in UCSC position syntax."""
+    return f"chr{segment.chromosome}:{segment.start}-{segment.end}"
+
+
+_SEGMENT_END_SEARCH: int = 1_000_000
+"""How far inward, in bases, to look for a liftable position when a segment end does not lift."""
+
+_SEGMENT_END_STEP: int = 1_000
+"""The stride, in bases, of the inward search for a liftable segment end."""
+
+
+def _lift_segment_end(
+    lift_position: LiftPosition, chromosome: str, position: int, *, inward: int, limit: int
+) -> LiftedCoordinate | None:
+    """
+    Lift one end of a segment, moving inward to the nearest position that lifts.
+
+    Args:
+        lift_position: The lifter between the source and target builds.
+        chromosome: The segment's source contig.
+        position: The 1-based source position of the segment end.
+        inward: The direction into the segment: 1 from its start, -1 from its end.
+        limit: The farthest distance, in bases, to move inward.
+
+    Returns:
+        The lifted coordinate of the first position that lifts, or None when no
+        position within ``limit`` does.
+    """
+    for offset in range(0, limit + 1, _SEGMENT_END_STEP):
+        lifted = lift_position(chromosome, position + inward * offset)
+        if lifted is not None:
+            return lifted
+    return None
+
+
+def _lift_segment(
+    lift_position: LiftPosition | None,
+    segment: CopyNumberSegment,
+    context: TrackContext,
+) -> tuple[int, int]:
+    """
+    Lift both ends of a copy-number segment onto the target build.
+
+    A segment often ends in sequence that only one build has, next to a
+    centromere or telomere. Its boundaries are approximate, so an end that does
+    not lift moves inward to the nearest position that does, by at most 1 Mb and
+    never past the middle of the segment.
+
+    Args:
+        lift_position: The lifter, or None when the source and target builds match.
+        segment: The source segment.
+        context: The shared per-run context, used to name the builds in a failure.
+
+    Returns:
+        The 1-based first and last positions of the segment on the target build.
+
+    Raises:
+        LiftoverError: When either end fails to lift, or the ends lift to the
+            minus strand or out of order, which means the segment was rearranged
+            between builds.
+    """
+    if lift_position is None:
+        return segment.start, segment.end
+    limit = min(_SEGMENT_END_SEARCH, (segment.end - segment.start) // 2)
+    start = _lift_segment_end(
+        lift_position, segment.chromosome, segment.start, inward=1, limit=limit
+    )
+    end = _lift_segment_end(lift_position, segment.chromosome, segment.end, inward=-1, limit=limit)
+    if (
+        start is None
+        or end is None
+        or start.negative_strand
+        or end.negative_strand
+        or start.position >= end.position
+    ):
+        raise LiftoverError(
+            f"Could not lift the copy-number segment at {_segment_locus(segment)} "
+            f"from {context.source_build.grch_name} to {context.target_build.grch_name}."
+        )
+    return start.position, end.position
+
+
+def build_copy_number_record(
+    segment: CopyNumberSegment,
+    event: CopyNumberEvent,
+    profile: CopyNumberProfile,
+    context: TrackContext,
+    *,
+    lift_position: LiftPosition | None,
+    anchor_base: AnchorBase | None,
+) -> VcfRecord:
+    """
+    Convert one altered copy-number segment into a symbolic-allele VCF record.
+
+    The record follows the VCF convention for symbolic structural alleles: POS is
+    the base before the segment, REF is the reference base there, ALT is
+    ``<DEL>``, ``<DUP>`` or ``<CNV>``, and END is the last base of the segment.
+
+    Args:
+        segment: The source segment.
+        event: The alteration the segment carries against the profile's baseline.
+        profile: The copy-number profile the segment belongs to.
+        context: The shared per-run context.
+        lift_position: The lifter, or None when the source and target builds match.
+        anchor_base: A callable returning the target reference base at POS, or
+            None to write a placeholder ``N``.
+
+    Returns:
+        The record, with its contig in the unprefixed internal style.
+
+    Raises:
+        LiftoverError: When the segment cannot be lifted to the target build.
+    """
+    start, end = _lift_segment(lift_position, segment, context)
+    position = max(start - 1, 1)
+    info: dict[str, InfoValue] = {"SVTYPE": str(event), "IMPRECISE": True}
+    info["CN"] = round(segment.total_copies, 2)
+    if segment.minor_copies is not None:
+        info["MINOR_CN"] = round(segment.minor_copies, 2)
+    if segment.loss_of_heterozygosity:
+        info["LOH"] = True
+    info["CN_BASELINE"] = profile.baseline
+    info["PLOIDY"] = round(profile.ploidy, 2)
+    info["CELL_LINE"] = context.cell_line
+    info["SAMPLE_ID"] = context.sample_id
+    info["SOURCE"] = context.source
+    info["ORIGINAL_BUILD"] = context.source_build.grch_name
+    if lift_position is not None:
+        info["ORIGINAL_LOCUS"] = _segment_locus(segment)
+        info["LIFTED"] = True
+    if anchor_base is not None:
+        reference_allele, info["ANCHOR"] = anchor_base(segment.chromosome, position), "reference"
+    else:
+        reference_allele, info["ANCHOR"] = "N", "placeholder"
+    return VcfRecord(
+        contig=segment.chromosome,
+        position=position,
+        identifier=None,
+        reference_allele=reference_allele,
+        alternate_allele=f"<{event}>",
+        info=info,
+        end=end,
+    )
+
+
+def build_copy_number_records(
+    profile: CopyNumberProfile,
+    context: TrackContext,
+    *,
+    lift_position: LiftPosition | None,
+    anchor_base: AnchorBase | None,
+    raise_on_liftover_fails: bool = False,
+) -> tuple[list[VcfRecord], int]:
+    """
+    Convert a profile's altered segments, sorted into the target build's contig order.
+
+    Only a segment that departs from the profile's baseline becomes a record: one
+    with more or fewer copies, or one at the baseline copy number that has lost
+    heterozygosity. A segment that cannot be lifted is dropped with a warning,
+    like a mutation.
+
+    Args:
+        profile: The cell line's copy-number profile.
+        context: The shared per-run context.
+        lift_position: The lifter, or None when the source and target builds match.
+        anchor_base: A callable returning the target reference base, or None to
+            write a placeholder ``N`` as each record's REF.
+        raise_on_liftover_fails: Raise :class:`LiftoverError` on a liftover failure
+            instead of dropping the segment with a warning.
+
+    Returns:
+        A tuple of the sorted records and the count of altered segments that were
+        dropped because they could not be lifted or sit on a contig that is not
+        part of the target build.
+
+    Raises:
+        LiftoverError: When a segment cannot be lifted and
+            ``raise_on_liftover_fails`` is True.
+    """
+    order = contig_order(context.target_build)
+    records: list[VcfRecord] = []
+    dropped = 0
+    for segment, event in profile.alterations():
+        if segment.chromosome not in order:
+            dropped += 1
+            continue
+        try:
+            record = build_copy_number_record(
+                segment,
+                event,
+                profile,
+                context,
+                lift_position=lift_position,
+                anchor_base=anchor_base,
+            )
+        except LiftoverError as error:
+            if raise_on_liftover_fails:
+                raise
+            logger.warning(f"Dropping copy-number segment: {error}")
+            dropped += 1
+            continue
+        records.append(record)
+    records.sort(key=lambda record: (order[record.contig], record.position))
+    return records, dropped
+
+
+def sort_records(records: Iterable[VcfRecord], build: GenomeBuild) -> list[VcfRecord]:
+    """
+    Sort records into a build's contig order, then by position.
+
+    Args:
+        records: The records to sort, each with its contig in the internal style.
+        build: The genome build whose contig order applies.
+
+    Returns:
+        The records in VCF order.
+    """
+    order = contig_order(build)
+    return sorted(records, key=lambda record: (order[record.contig], record.position))
+
+
 _PRIMARY_ASSEMBLY_NAMES: tuple[str, ...] = tuple(
     name for name, _length in contigs_for(GenomeBuild.hg38)
 )
@@ -794,12 +1045,21 @@ def _read_sibling_checksum(reference: Path) -> str | None:
     return None
 
 
+_ALT_DESCRIPTIONS: dict[CopyNumberEvent, str] = {
+    CopyNumberEvent.DEL: "Segment with fewer copies than the cell line's baseline copy number",
+    CopyNumberEvent.DUP: "Segment with more copies than the cell line's baseline copy number",
+    CopyNumberEvent.CNV: "Segment at the baseline copy number with loss of heterozygosity",
+}
+"""The symbolic ALT alleles of copy-number records and their header descriptions."""
+
+
 def build_header(
     context: TrackContext,
     version: str,
     *,
     contig_style: ContigStyle = ContigStyle.ucsc,
     reference: Path | None = None,
+    copy_number: CopyNumberProfile | None = None,
 ) -> "pysam.VariantHeader":
     """
     Build a VCF header for the target build with the full INFO schema.
@@ -827,6 +1087,9 @@ def build_header(
             ``.fai`` index is read and its contig names and lengths are emitted
             as the ``##contig`` lines, and the ``##reference`` meta-line records
             the FASTA path.
+        copy_number: The cell line's copy-number profile, whose identifier,
+            ploidy and baseline are recorded as meta-lines, or None when the
+            track holds no copy-number records.
 
     Returns:
         A pysam variant header populated with meta, contig, and INFO lines.
@@ -850,6 +1113,10 @@ def build_header(
     if context.citation is not None:
         header.add_line(f"##cellme_sourceCitation={context.citation}")
     header.add_line(f"##cellme_sourceBuild={context.source_build.grch_name}")
+    if copy_number is not None:
+        header.add_line(f"##cellme_copyNumberProfile={copy_number.profile_id}")
+        header.add_line(f"##cellme_ploidy={copy_number.ploidy:.2f}")
+        header.add_line(f"##cellme_copyNumberBaseline={copy_number.baseline}")
     if reference is not None:
         fasta = pysam.FastaFile(str(reference))
         _validate_reference_contigs(fasta)
@@ -859,6 +1126,8 @@ def build_header(
     else:
         for name, length in contigs_for(context.target_build):
             header.add_line(f"##contig=<ID={styled_contig(name, contig_style)},length={length}>")
+    for event, description in _ALT_DESCRIPTIONS.items():
+        header.add_line(f'##ALT=<ID={event},Description="{description}">')
     for field in INFO_FIELDS:
         header.add_line(
             f"##INFO=<ID={field.key},Number={field.number},"
@@ -899,7 +1168,7 @@ def _to_pysam_record(
     else:
         chrom = styled_contig(record.contig, contig_style)
     start = record.position - 1
-    stop = start + len(record.reference_allele)
+    stop = start + len(record.reference_allele) if record.end is None else record.end
     return header.new_record(
         contig=chrom,
         start=start,

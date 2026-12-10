@@ -15,6 +15,7 @@ from cellme.depmap import NoMutationCallsError
 from cellme.depmap import cache_directory
 from cellme.depmap import fetch_release_file
 from cellme.depmap import mutation_from_row
+from cellme.depmap import read_copy_number
 from cellme.depmap import read_models
 from cellme.depmap import read_mutations
 from cellme.depmap import resolve_model
@@ -288,3 +289,74 @@ def test_fetch_release_file_reports_offline_without_a_cached_copy(tmp_path: Path
     release = _release(b"payload")
     with pytest.raises(SourceUnavailableError, match="not cached yet"):
         fetch_release_file(release, release.models, session=_OfflineSession(), directory=tmp_path)  # type: ignore[arg-type]
+
+
+def _segment_row(profile: str, total: str, minor: str = "2.0", loh: str = "") -> dict[str, str]:
+    return {
+        "ProfileID": profile,
+        "Chromosome": "17",
+        "Start": "1001",
+        "End": "2000",
+        "SegmentAbsoluteCN": total,
+        "MinorAlleleAbsoluteCN": minor,
+        "LoHStatus": loh,
+    }
+
+
+def _copy_number_tables(
+    tmp_path: Path, segments: list[dict[str, str]], ploidy: str = "4.24"
+) -> dict[str, Path]:
+    """Write a release's copy-number tables for MV4-11 with a default exome and a second genome."""
+    profiles = [
+        {"ProfileID": "PR-exome", "ModelID": MV411.model_id, "Datatype": "wes"},
+        {"ProfileID": "PR-genome", "ModelID": MV411.model_id, "Datatype": "wgs"},
+        {"ProfileID": "PR-rna", "ModelID": MV411.model_id, "Datatype": "rna"},
+        {"ProfileID": "PR-other", "ModelID": MOLM13.model_id, "Datatype": "wgs"},
+    ]
+    defaults = [{"ModelID": MV411.model_id, "ProfileID": "PR-exome", "ProfileType": "dna"}]
+    signatures = [{"": "PR-exome", "Ploidy": ploidy}, {"": "PR-genome", "Ploidy": "2.1"}]
+    return {
+        "profiles": _write_csv(tmp_path / "profiles.csv", profiles),
+        "defaults": _write_csv(tmp_path / "defaults.csv", defaults),
+        "segments": _write_csv(tmp_path / "segments.csv", segments),
+        "signatures": _write_csv(tmp_path / "signatures.csv", signatures),
+    }
+
+
+def test_read_copy_number_reads_the_default_profile(tmp_path: Path) -> None:
+    tables = _copy_number_tables(
+        tmp_path,
+        [
+            _segment_row("PR-exome", "3.0", "0.0", "LOH"),
+            _segment_row("PR-exome", "", ""),
+            _segment_row("PR-genome", "2.0"),
+            _segment_row("PR-other", "9.0"),
+        ],
+    )
+    profile = read_copy_number(**tables, model=MV411)
+    assert profile is not None
+    assert (profile.profile_id, profile.ploidy) == ("PR-exome", 4.24)
+    (segment,) = profile.segments
+    assert (segment.chromosome, segment.start, segment.end) == ("17", 1001, 2000)
+    assert (segment.total_copies, segment.minor_copies) == (3.0, 0.0)
+    assert segment.loss_of_heterozygosity
+
+
+def test_read_copy_number_falls_back_to_a_profile_with_segments(tmp_path: Path) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-genome", "2.0", "")])
+    profile = read_copy_number(**tables, model=MV411)
+    assert profile is not None
+    assert (profile.profile_id, profile.ploidy) == ("PR-genome", 2.1)
+    assert profile.segments[0].minor_copies is None
+
+
+def test_read_copy_number_derives_a_missing_ploidy_from_the_segments(tmp_path: Path) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0")], ploidy="")
+    profile = read_copy_number(**tables, model=MV411)
+    assert profile is not None
+    assert profile.ploidy == 3.0
+
+
+def test_read_copy_number_is_none_without_segments(tmp_path: Path) -> None:
+    tables = _copy_number_tables(tmp_path, [_segment_row("PR-other", "9.0")])
+    assert read_copy_number(**tables, model=MV411) is None

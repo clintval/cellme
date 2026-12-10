@@ -10,7 +10,7 @@
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
 
-Convert a human cell line identifier into a truth-track VCF of its known mutations.
+Convert a human cell line identifier into a truth-track VCF of its known mutations and copy number.
 
 ## Introduction
 
@@ -25,7 +25,8 @@ Choose the mutation source with `--source`:
 Coordinates are lifted to the requested `--build` (hg38 by default) when it differs from the source's native build.
 
 DepMap's newer calls recover longer insertions and deletions that the 2019 CCLE study misses, such as the homozygous FLT3 internal tandem duplication in MV4-11.
-On first use, the DepMap release files (about 340 MB) are downloaded, checked against their pinned MD5 checksums, and cached under `$XDG_CACHE_HOME/cellme/depmap` (`~/.cache/cellme/depmap` by default).
+The DepMap source also writes the cell line's copy-number alterations as `<DEL>`, `<DUP>`, and `<CNV>` records in the same VCF.
+On first use, the DepMap release files (about 375 MB) are downloaded, checked against their pinned MD5 checksums, and cached under `$XDG_CACHE_HOME/cellme/depmap` (`~/.cache/cellme/depmap` by default).
 DepMap data are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), so cellme records the release DOI in a `##cellme_sourceCitation` header line.
 
 ## Installation
@@ -59,6 +60,33 @@ The build keys are `hg38` and `hg19` (the Ensembl names `GRCh38` and `GRCh37` ar
 Queries are matched case-insensitively, ignoring punctuation, so `MV4-11`, `MV-4-11`, and `mv411` all resolve to the same cell line.
 The DepMap source also accepts a DepMap model ID (`ACH-000045`), a Cellosaurus RRID (`CVCL_0064`), or a full CCLE name such as `MV411_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE`.
 
+## Copy Number
+
+With the `depmap_24q4` source, each copy-number alteration is a record with a symbolic allele that spans from `POS` to `END`, next to the mutations it covers.
+MV4-11 has two copies of one chromosome 13 haplotype and none of the other, which is why its FLT3 internal tandem duplication is homozygous:
+
+```console
+❯ bcftools query --regions chr13:28003274-28100592 --format '%POS %END %ID %SVTYPE CN=%CN MINOR_CN=%MINOR_CN LOH=%LOH\n' MV4-11.hg38.vcf.gz
+20188647 34678995 . CNV CN=2 MINOR_CN=0 LOH=1
+28034117 28034117 FLT3:D600_L601insHVDFREYEYD . CN=. MINOR_CN=. LOH=.
+```
+
+Gains and losses are called against the cell line's own baseline, its ploidy rounded to a whole copy, and not against two copies.
+A segment at three copies is therefore a loss in the tetraploid line MOLT-4 and a gain in a diploid line.
+
+| ALT     | Segment                                                              |
+| ------- | -------------------------------------------------------------------- |
+| `<DEL>` | Fewer copies than the baseline.                                      |
+| `<DUP>` | More copies than the baseline.                                       |
+| `<CNV>` | The baseline copy number with loss of heterozygosity.                |
+
+A segment at the baseline copy number that keeps both parental haplotypes is not written.
+The segments are DepMap's absolute copy-number calls, made with [PureCN](https://github.com/lima1/PureCN) from whole-genome or whole-exome sequencing, so their boundaries are approximate and every record is flagged `IMPRECISE`.
+The profile, ploidy, and baseline are recorded in the `##cellme_copyNumberProfile`, `##cellme_ploidy`, and `##cellme_copyNumberBaseline` header lines.
+When a segment is lifted to another build, an end that has no counterpart there moves inward to the nearest position that lifts, by at most 1 Mb.
+DepMap publishes no absolute copy number for some cell lines; cellme then logs a warning and writes the mutations alone.
+Pass `--no-copy-number` to leave the copy-number records out.
+
 ## Known-Variant Check
 
 After writing the records, cellme compares them with the driver mutations that [Cellosaurus](https://www.cellosaurus.org/) curates from the literature for the cell line.
@@ -81,7 +109,7 @@ cellme caches everything it downloads under `$XDG_CACHE_HOME/cellme` (`~/.cache/
 | Source        | Cached                                                     | Refreshed                                                       |
 | ------------- | ---------------------------------------------------------- | --------------------------------------------------------------- |
 | `ccle_2019`   | The study's sample list and each queried cell line's calls | When cBioPortal reports a new import date for the study          |
-| `depmap_24q4` | The release's model and mutation tables                    | Never, since each release is pinned by its file checksums        |
+| `depmap_24q4` | The release's model, mutation, and copy-number tables      | Never, since each release is pinned by its file checksums        |
 | Cellosaurus   | Each checked cell line's entry                             | When a new Cellosaurus release is out, checked at most once a day |
 
 On every `ccle_2019` run cellme asks cBioPortal for the study's import date, a request of a few hundred bytes, and clears that study's cache if the date has changed.
@@ -107,7 +135,20 @@ Every record is annotated with compact, self-describing INFO fields.
 | `ORIGINAL_BUILD` | String  | Genome build of the source coordinates before any liftover.                 |
 | `ORIGINAL_LOCUS` | String  | Original locus before liftover in UCSC position format, e.g. `chr17:7577022`. |
 | `LIFTED`         | Flag    | Coordinate was lifted from `ORIGINAL_BUILD` to the output reference build.   |
-| `ANCHOR`         | String  | Provenance of the indel anchor base: `reference`, `source`, or `placeholder`. |
+| `ANCHOR`         | String  | Provenance of the anchor base of an indel or copy-number record: `reference`, `source`, or `placeholder`. |
+
+Copy-number records carry these fields in place of the gene and protein fields.
+
+| Key           | Type    | Description                                                                          |
+| ------------- | ------- | ------------------------------------------------------------------------------------ |
+| `END`         | Integer | End position of the copy-number segment.                                             |
+| `SVTYPE`      | String  | Copy-number alteration against `CN_BASELINE`: `DEL`, `DUP`, or `CNV`.                |
+| `IMPRECISE`   | Flag    | Segment boundaries are approximate.                                                  |
+| `CN`          | Float   | Absolute total copy number of the segment.                                           |
+| `MINOR_CN`    | Float   | Absolute copy number of the less abundant parental haplotype of the segment.         |
+| `LOH`         | Flag    | Segment has lost heterozygosity.                                                     |
+| `CN_BASELINE` | Integer | Copy number `DEL` and `DUP` are called against: the ploidy rounded to a whole copy.  |
+| `PLOIDY`      | Float   | Mean absolute copy number across the cell line genome.                               |
 
 For DepMap, `VARIANT_CLASS` is derived from the VEP consequence the same way DepMap's own MAF export classifies it.
 
