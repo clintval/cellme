@@ -6,12 +6,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 import requests
 from rapidfuzz import fuzz
 from rapidfuzz import process
+from typeline import Codecs
 from typeline import CsvReader
 from typeline import ExtraColumns
+from typeline import FieldCodec
 from typeline import RecordType
 
 from cellme.cache import cache_root
@@ -244,6 +247,19 @@ def fetch_release_file(
     return destination
 
 
+Trimmed = Annotated[str, "trimmed"]
+"""Text that a release may pad with spaces, read without them."""
+
+WholeNumber = Annotated[int, "whole number"]
+"""An integer that a release may write with a trailing ``.0``."""
+
+_CODECS: Codecs = {
+    Trimmed: FieldCodec(from_text=str.strip, into_text=str),
+    WholeNumber: FieldCodec(from_text=lambda text: int(float(text)), into_text=str),
+}
+"""How the fields of a DepMap row that need more than a plain cast are read."""
+
+
 def _read_table(
     row_type: type[RecordType], path: Path, columns: Mapping[str, str]
 ) -> CsvReader[RecordType]:
@@ -258,15 +274,7 @@ def _read_table(
     Returns:
         A reader of the table's rows in file order, which treats no line as a comment.
     """
-    return CsvReader.from_path[row_type](path, rename=columns, comment_prefixes=())
-
-
-def _optional(value: str | None) -> str | None:
-    """Return a stripped CSV field, or None when it is empty."""
-    if value is None:
-        return None
-    text = value.strip()
-    return text or None
+    return CsvReader.from_path[row_type](path, rename=columns, codecs=_CODECS, comment_prefixes=())
 
 
 @dataclass(frozen=True)
@@ -276,9 +284,9 @@ class _ModelRow:
     model_id: str
     cell_line_name: str
     stripped_cell_line_name: str
-    ccle_name: str | None
-    rrid: str | None
-    lineage: str | None
+    ccle_name: Trimmed | None
+    rrid: Trimmed | None
+    lineage: Trimmed | None
     extra: ExtraColumns = ()
 
 
@@ -308,9 +316,9 @@ def read_models(path: Path) -> list[DepMapModel]:
             model_id=row.model_id,
             cell_line_name=row.cell_line_name,
             stripped_cell_line_name=row.stripped_cell_line_name,
-            ccle_name=_optional(row.ccle_name),
-            rrid=_optional(row.rrid),
-            lineage=_optional(row.lineage),
+            ccle_name=row.ccle_name or None,
+            rrid=row.rrid or None,
+            lineage=row.lineage or None,
         )
         for row in _read_table(_ModelRow, path, _MODEL_COLUMNS)
     ]
@@ -442,12 +450,11 @@ class MutationRow:
     consequence: str
     """The ``&``-joined VEP consequence terms of the variant."""
 
-    protein_change: str | None
+    protein_change: Trimmed | None
     gene: str
-    entrez_gene_id: float | None
-    """The Entrez gene identifier, a float because a release may write ``2322`` as ``2322.0``."""
+    entrez_gene_id: WholeNumber | None
 
-    mane_select: str | None
+    mane_select: Trimmed | None
     model_id: str
     extra: ExtraColumns = ()
 
@@ -507,7 +514,7 @@ def mutation_from_row(row: MutationRow) -> Mutation:
     protein_start, protein_end = _protein_positions(protein_change)
     return Mutation(
         gene=row.gene,
-        entrez_gene_id=None if row.entrez_gene_id is None else int(row.entrez_gene_id),
+        entrez_gene_id=row.entrez_gene_id,
         chromosome=chromosome,
         start_position=start,
         end_position=end,
