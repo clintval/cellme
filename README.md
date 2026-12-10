@@ -106,7 +106,7 @@ A warning is logged for every curated mutation without a matching call, and when
 ```
 
 A curated mutation matches a record in the same gene on the same first residue, so `p.Lys267Argfs*9` matches `K267Rfs*9`; one without a protein change, such as an internal tandem duplication, matches any record in its gene.
-Curated variants that a VCF of small variants omits, such as gene fusions, are summarized in one informational line.
+Curated variants that cellme does not check, such as gene fusions and gene deletions, are summarized in one informational line.
 The check never fails a run: it is skipped with a warning when Cellosaurus cannot be reached and the entry is not cached.
 Pass `--skip-cellosaurus-check` to turn it off.
 

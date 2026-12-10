@@ -119,7 +119,7 @@ class KnownVariant:
 
     @property
     def representable(self) -> bool:
-        """Whether a VCF of small variants could hold this variation at all."""
+        """Whether cellme checks the truth track for this kind of variation."""
         return self.variation_type == "Mutation"
 
     @property
@@ -339,7 +339,7 @@ def check_known_variants(
 
     A warning is logged for every curated mutation the track has no call for,
     and for every note that flags the line as misidentified or contaminated.
-    Variants a VCF of small variants cannot hold, such as gene fusions, are
+    Variants cellme does not check, such as gene fusions and gene deletions, are
     summarized in one informational line, and statements that a gene has no
     reported mutation are ignored.
 
@@ -370,7 +370,7 @@ def check_known_variants(
     unrepresentable = [variant for variant in entry.variants if not variant.representable]
     if unrepresentable:
         labels = ", ".join(repr(variant.label) for variant in unrepresentable)
-        logger.info(f"Cellosaurus also reports variants a VCF of small variants omits: {labels}")
+        logger.info(f"Cellosaurus also reports variants cellme does not check: {labels}")
     if not mutations:
         logger.info(f"Cellosaurus reports no mutations for {cell_line!r} ({entry.rrid!r})")
         return missing
