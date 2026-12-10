@@ -134,6 +134,7 @@ addopts    = [
     "--import-mode=importlib",
     "--cov"
 ]
+filterwarnings = ["error"]
 
 [tool.coverage.run]
 omit = ["tests/*"]
