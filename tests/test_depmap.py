@@ -1,7 +1,9 @@
 import csv
 import hashlib
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import requests
@@ -11,6 +13,7 @@ from cellme.cbioportal import CellLineNotFoundError
 from cellme.depmap import DepMapModel
 from cellme.depmap import DepMapRelease
 from cellme.depmap import FigshareFile
+from cellme.depmap import MutationRow
 from cellme.depmap import NoMutationCallsError
 from cellme.depmap import cache_directory
 from cellme.depmap import fetch_release_file
@@ -39,7 +42,20 @@ MOLM13 = DepMapModel(
     lineage="Myeloid",
 )
 
-FLT3_ITD_ROW = {
+FLT3_ITD_ROW = MutationRow(
+    chromosome="chr13",
+    position=28034117,
+    reference="A",
+    alternate="AGATCATATTCATATTCTCTGAAATCAACGT",
+    consequence="inframe_insertion",
+    protein_change="p.D600_L601insHVDFREYEYD",
+    gene="FLT3",
+    entrez_gene_id=2322,
+    mane_select="NM_004119.3",
+    model_id="ACH-000045",
+)
+
+FLT3_ITD_CSV_ROW = {
     "Chrom": "chr13",
     "Pos": "28034117",
     "Ref": "A",
@@ -54,8 +70,8 @@ FLT3_ITD_ROW = {
 }
 
 
-def _row(**overrides: str) -> dict[str, str]:
-    return {**FLT3_ITD_ROW, **overrides}
+def _row(**overrides: Any) -> MutationRow:
+    return replace(FLT3_ITD_ROW, **overrides)
 
 
 def test_mutation_from_row_splits_the_anchor_off_an_insertion() -> None:
@@ -77,11 +93,11 @@ def test_mutation_from_row_splits_the_anchor_off_an_insertion() -> None:
 def test_mutation_from_row_splits_the_anchor_off_a_deletion() -> None:
     mutation = mutation_from_row(
         _row(
-            Pos="935889",
-            Ref="ACCCG",
-            Alt="A",
-            VariantInfo="frameshift_variant",
-            ProteinChange="p.A322VfsTer56",
+            position=935889,
+            reference="ACCCG",
+            alternate="A",
+            consequence="frameshift_variant",
+            protein_change="p.A322VfsTer56",
         )
     )
     assert (mutation.start_position, mutation.end_position) == (935890, 935893)
@@ -98,7 +114,7 @@ def test_mutation_from_row_splits_the_anchor_off_a_deletion() -> None:
     [("G", "A", "SNP"), ("GC", "AA", "DNP"), ("GCA", "AAT", "TNP"), ("GCAT", "AATC", "ONP")],
 )
 def test_mutation_from_row_keeps_substitutions_whole(ref: str, alt: str, variant_type: str) -> None:
-    mutation = mutation_from_row(_row(Ref=ref, Alt=alt, VariantInfo="missense_variant"))
+    mutation = mutation_from_row(_row(reference=ref, alternate=alt, consequence="missense_variant"))
     assert (mutation.start_position, mutation.end_position) == (28034117, 28034116 + len(ref))
     assert (mutation.reference_allele, mutation.variant_allele) == (ref, alt)
     assert mutation.anchor_base is None
@@ -123,14 +139,20 @@ def test_mutation_from_row_keeps_substitutions_whole(ref: str, alt: str, variant
 def test_mutation_from_row_maps_vep_consequences_to_maf_classes(
     consequence: str, ref: str, alt: str, expected: str
 ) -> None:
-    assert mutation_from_row(_row(Ref=ref, Alt=alt, VariantInfo=consequence)).variant_class == (
-        expected
-    )
+    row = _row(reference=ref, alternate=alt, consequence=consequence)
+    assert mutation_from_row(row).variant_class == expected
 
 
 def test_mutation_from_row_handles_missing_annotations_and_the_mitochondrion() -> None:
     mutation = mutation_from_row(
-        _row(Chrom="chrM", Ref="G", Alt="A", ProteinChange="", EntrezGeneID="", VepManeSelect="")
+        _row(
+            chromosome="chrM",
+            reference="G",
+            alternate="A",
+            protein_change=None,
+            entrez_gene_id=None,
+            mane_select=None,
+        )
     )
     assert mutation.chromosome == "MT"
     assert mutation.protein_change is None
@@ -198,16 +220,52 @@ def test_read_models_parses_identifiers(tmp_path: Path) -> None:
     ]
 
 
+def test_read_models_strips_padded_identifiers(tmp_path: Path) -> None:
+    path = _write_csv(
+        tmp_path / "Model.csv",
+        [
+            {
+                "ModelID": "ACH-002648",
+                "CellLineName": "CX-03",
+                "StrippedCellLineName": "CX03",
+                "CCLEName": " ",
+                "RRID": " CVCL_RQ40",
+                "OncotreeLineage": "Bowel",
+            }
+        ],
+    )
+    assert read_models(path) == [
+        DepMapModel("ACH-002648", "CX-03", "CX03", None, "CVCL_RQ40", "Bowel")
+    ]
+
+
 def test_read_mutations_keeps_only_the_model(tmp_path: Path) -> None:
     path = _write_csv(
         tmp_path / "OmicsSomaticMutations.csv",
-        [FLT3_ITD_ROW, _row(ModelID="ACH-000362", HugoSymbol="NRAS")],
+        [FLT3_ITD_CSV_ROW, {**FLT3_ITD_CSV_ROW, "ModelID": "ACH-000362", "HugoSymbol": "NRAS"}],
     )
-    assert [mutation.gene for mutation in read_mutations(path, MV411)] == ["FLT3"]
+    assert read_mutations(path, MV411) == [mutation_from_row(FLT3_ITD_ROW)]
+
+
+def test_read_mutations_reads_empty_cells_as_missing(tmp_path: Path) -> None:
+    row = {**FLT3_ITD_CSV_ROW, "ProteinChange": "", "EntrezGeneID": "", "VepManeSelect": ""}
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
+    (mutation,) = read_mutations(path, MV411)
+    assert mutation.protein_change is None
+    assert mutation.entrez_gene_id is None
+    assert mutation.refseq_mrna_id is None
+
+
+def test_read_mutations_reads_an_entrez_gene_id_written_as_a_float(tmp_path: Path) -> None:
+    path = _write_csv(
+        tmp_path / "OmicsSomaticMutations.csv", [{**FLT3_ITD_CSV_ROW, "EntrezGeneID": "2322.0"}]
+    )
+    (mutation,) = read_mutations(path, MV411)
+    assert mutation.entrez_gene_id == 2322
 
 
 def test_read_mutations_rejects_a_model_without_calls(tmp_path: Path) -> None:
-    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [FLT3_ITD_ROW])
+    path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [FLT3_ITD_CSV_ROW])
     with pytest.raises(NoMutationCallsError, match="ACH-000362 \\(MOLM-13\\)"):
         read_mutations(path, MOLM13)
 
