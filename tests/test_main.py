@@ -350,6 +350,20 @@ def test_cli_rejects_study_with_a_depmap_source(
     assert "--study only applies to --source ccle_2019" in capsys.readouterr().err
 
 
+def test_cli_reports_a_malformed_release_table_without_a_traceback(
+    monkeypatch: MonkeyPatch, tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    """A cached table with a missing column ends the run with a message, not a traceback."""
+    table = tmp_path / "Model.csv"
+    table.write_text("ModelID,CellLineName\nACH-000045,MV4-11\n")
+    monkeypatch.setattr("cellme.tools.truth_track.fetch_release_file", lambda *_a, **_k: table)
+    monkeypatch.setattr("sys.argv", ["cellme", "MV4-11", "--output", str(tmp_path / "out.vcf")])
+    with pytest.raises(SystemExit) as exc_info:
+        main.run()
+    assert exc_info.value.code == 1
+    assert "Delete the file to download it again." in capsys.readouterr().err
+
+
 def test_cli_defaults_to_the_depmap_source(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     """Without --source the DepMap release is read rather than cBioPortal."""
     _patch_depmap(monkeypatch, _snv_on_contig_17("A"))
