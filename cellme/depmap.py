@@ -96,7 +96,7 @@ class CopyNumberFiles:
     """The table of sequencing profiles, which maps each profile to its model and data type."""
 
     default_profiles: FigshareFile
-    """The table naming the profile DepMap prefers for each model."""
+    """The table that gives the profile DepMap prefers for each model."""
 
     segments: FigshareFile
     """The table of absolute copy-number segments per profile."""
@@ -489,7 +489,7 @@ def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[st
     """
     List a model's DNA sequencing profiles, most preferred first.
 
-    The profile DepMap names as the model's default comes first, then whole-genome
+    The profile DepMap lists as the model's default comes first, then whole-genome
     before whole-exome profiles, then profile identifier order.
 
     Args:
