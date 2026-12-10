@@ -20,6 +20,7 @@ from cellme.chain import LiftInterval
 from cellme.copy_number import CopyNumberEvent
 from cellme.copy_number import CopyNumberProfile
 from cellme.copy_number import CopyNumberSegment
+from cellme.copy_number import whole_copies
 
 logger = logging.getLogger("cellme")
 
@@ -279,7 +280,8 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "or CNV for the baseline copy number with loss of heterozygosity",
     ),
     InfoField("IMPRECISE", "0", "Flag", "Segment boundaries are approximate"),
-    InfoField("CN", "1", "Float", "Absolute total copy number of the segment"),
+    InfoField("CN", "1", "Integer", "Total copy number of the segment as a whole copy"),
+    InfoField("ABSOLUTE_CN", "1", "Float", "Absolute total copy number of the segment"),
     InfoField(
         "MINOR_CN",
         "1",
@@ -291,9 +293,16 @@ INFO_FIELDS: tuple[InfoField, ...] = (
         "CN_BASELINE",
         "1",
         "Integer",
-        "Copy number DEL and DUP are called against: the cell line ploidy rounded to a whole copy",
+        "Copy number DEL and DUP are called against: the cell line ploidy rounded to a whole "
+        "copy, with halves rounded up",
     ),
-    InfoField("PLOIDY", "1", "Float", "Mean absolute copy number across the cell line genome"),
+    InfoField(
+        "PLOIDY",
+        "1",
+        "Float",
+        "Ploidy of the cell line from its copy-number caller, or its mean copy number when the "
+        "caller publishes none",
+    ),
 )
 """The complete, ordered INFO schema emitted by cellme."""
 
@@ -760,7 +769,8 @@ def build_copy_number_record(
     start, end = lifted_span or (segment.start, segment.end)
     position = max(start - 1, 1)
     info: dict[str, InfoValue] = {"SVTYPE": str(event), "IMPRECISE": True}
-    info["CN"] = round(segment.total_copies, 2)
+    info["CN"] = whole_copies(segment.total_copies)
+    info["ABSOLUTE_CN"] = round(segment.total_copies, 2)
     if segment.minor_copies is not None:
         info["MINOR_CN"] = round(segment.minor_copies, 2)
     if segment.loss_of_heterozygosity:

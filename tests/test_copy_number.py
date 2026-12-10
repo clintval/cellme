@@ -4,6 +4,7 @@ from cellme.copy_number import CopyNumberEvent
 from cellme.copy_number import CopyNumberProfile
 from cellme.copy_number import CopyNumberSegment
 from cellme.copy_number import mean_copies
+from cellme.copy_number import whole_copies
 
 
 def _segment(
@@ -29,11 +30,23 @@ def test_event_classifies_a_segment_against_the_baseline(
     assert _segment(total, loh=loh).event(baseline=4) is expected
 
 
+@pytest.mark.parametrize(
+    ("copies", "expected"), [(2.49, 2), (2.5, 3), (3.5, 4), (0.4, 0), (4.0, 4)]
+)
+def test_whole_copies_rounds_halves_up(copies: float, expected: int) -> None:
+    assert whole_copies(copies) == expected
+
+
 def test_profile_calls_alterations_against_its_rounded_ploidy() -> None:
     loss, neutral, gain = _segment(3.0), _segment(4.0), _segment(5.0)
     profile = CopyNumberProfile("PR-1", 4.24, (loss, neutral, gain))
     assert profile.baseline == 4
     assert profile.alterations() == [(loss, CopyNumberEvent.DEL), (gain, CopyNumberEvent.DUP)]
+
+
+@pytest.mark.parametrize(("ploidy", "expected"), [(2.5, 3), (3.5, 4), (3.49, 3)])
+def test_profile_rounds_a_half_ploidy_up_whether_odd_or_even(ploidy: float, expected: int) -> None:
+    assert CopyNumberProfile("PR-1", ploidy, ()).baseline == expected
 
 
 def test_mean_copies_weights_each_segment_by_its_length() -> None:

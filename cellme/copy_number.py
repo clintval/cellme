@@ -1,7 +1,21 @@
 """The copy-number profile of a cell line: its segments, ploidy, and copy-number baseline."""
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
+
+
+def whole_copies(copies: float) -> int:
+    """
+    Round an absolute copy number to the nearest whole copy, rounding halves up.
+
+    Args:
+        copies: The absolute copy number.
+
+    Returns:
+        The whole copy number, so that 2.5 copies becomes 3 and 3.5 copies becomes 4.
+    """
+    return math.floor(copies + 0.5)
 
 
 class CopyNumberEvent(StrEnum):
@@ -51,7 +65,7 @@ class CopyNumberSegment:
             The alteration the segment carries, or None for a segment at the
             baseline that keeps both parental haplotypes.
         """
-        copies = round(self.total_copies)
+        copies = whole_copies(self.total_copies)
         if copies < baseline:
             return CopyNumberEvent.DEL
         if copies > baseline:
@@ -67,14 +81,14 @@ class CopyNumberProfile:
     """The source identifier of the sequencing profile the segments were called from."""
 
     ploidy: float
-    """The mean absolute copy number across the cell line's genome."""
+    """The ploidy of the cell line from its copy-number caller, or its mean copy number."""
 
     segments: tuple[CopyNumberSegment, ...]
 
     @property
     def baseline(self) -> int:
         """The copy number gains and losses are called against: the ploidy as a whole copy."""
-        return round(self.ploidy)
+        return whole_copies(self.ploidy)
 
     def alterations(self) -> list[tuple[CopyNumberSegment, CopyNumberEvent]]:
         """

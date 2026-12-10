@@ -841,7 +841,8 @@ def test_copy_number_record_is_a_symbolic_allele_anchored_before_the_segment() -
     assert record.info == {
         "SVTYPE": "DEL",
         "IMPRECISE": True,
-        "CN": 3.0,
+        "CN": 3,
+        "ABSOLUTE_CN": 3.0,
         "MINOR_CN": 1.0,
         "CN_BASELINE": 4,
         "PLOIDY": 4.24,
@@ -997,5 +998,6 @@ def test_written_copy_number_record_spans_to_its_end(tmp_path: Path) -> None:
     with pysam.VariantFile(str(output)) as vcf:
         (loss,) = list(vcf.fetch("chr17", 7_661_778, 7_687_550))
     assert (loss.pos, loss.stop, loss.alts) == (443422, 10309479, ("<DEL>",))
-    assert (loss.info["SVTYPE"], loss.info["CN"], loss.info["MINOR_CN"]) == ("DEL", 3.0, 1.0)
+    assert (loss.info["SVTYPE"], loss.info["CN"], loss.info["MINOR_CN"]) == ("DEL", 3, 1.0)
+    assert loss.info["ABSOLUTE_CN"] == 3.0
     assert loss.info["IMPRECISE"] is True

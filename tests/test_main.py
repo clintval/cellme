@@ -449,7 +449,7 @@ def test_cli_writes_copy_number_alterations_next_to_the_mutations(
         assert "##cellme_copyNumberBaseline=2" in str(vcf.header)
         gain, insertion = list(vcf)
     assert (gain.contig, gain.pos, gain.stop, gain.alts) == ("chr8", 200000, 145000000, ("<DUP>",))
-    assert (gain.info["CN"], gain.info["CN_BASELINE"]) == (3.0, 2)
+    assert (gain.info["CN"], gain.info["CN_BASELINE"]) == (3, 2)
     assert insertion.info["GENE"] == "FLT3"
 
 

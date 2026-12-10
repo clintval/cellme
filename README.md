@@ -72,6 +72,7 @@ MV4-11 has two copies of one chromosome 13 haplotype and none of the other, whic
 ```
 
 Gains and losses are called against the cell line's own baseline, its ploidy rounded to a whole copy, and not against two copies.
+The ploidy and each segment are rounded with halves rounded up, so 2.5 copies is 3.
 A segment at three copies is therefore a loss in the tetraploid line MOLT-4 and a gain in a diploid line.
 
 | ALT     | Segment                                                              |
@@ -147,11 +148,12 @@ Copy-number records carry these fields in place of the gene and protein fields.
 | `END`         | Integer | End position of the copy-number segment.                                             |
 | `SVTYPE`      | String  | Copy-number alteration against `CN_BASELINE`: `DEL`, `DUP`, or `CNV`.                |
 | `IMPRECISE`   | Flag    | Segment boundaries are approximate.                                                  |
-| `CN`          | Float   | Absolute total copy number of the segment.                                           |
+| `CN`          | Integer | Total copy number of the segment as a whole copy.                                    |
+| `ABSOLUTE_CN` | Float   | Absolute total copy number of the segment.                                           |
 | `MINOR_CN`    | Float   | Absolute copy number of the less abundant parental haplotype of the segment.         |
 | `LOH`         | Flag    | Segment has lost heterozygosity.                                                     |
 | `CN_BASELINE` | Integer | Copy number `DEL` and `DUP` are called against: the ploidy rounded to a whole copy.  |
-| `PLOIDY`      | Float   | Mean absolute copy number across the cell line genome.                               |
+| `PLOIDY`      | Float   | Ploidy of the cell line from its copy-number caller, or its mean copy number.        |
 
 For DepMap, `VARIANT_CLASS` is derived from the VEP consequence the same way DepMap's own MAF export classifies it.
 
