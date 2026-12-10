@@ -16,6 +16,7 @@ from cellme.builds import contig_order
 from cellme.builds import contigs_for
 from cellme.builds import styled_contig
 from cellme.cbioportal import Mutation
+from cellme.chain import LiftInterval
 from cellme.copy_number import CopyNumberEvent
 from cellme.copy_number import CopyNumberProfile
 from cellme.copy_number import CopyNumberSegment
@@ -726,92 +727,14 @@ def _segment_locus(segment: CopyNumberSegment) -> str:
     return f"chr{segment.chromosome}:{segment.start}-{segment.end}"
 
 
-_SEGMENT_END_SEARCH: int = 1_000_000
-"""How far inward, in bases, to look for a liftable position when a segment end does not lift."""
-
-_SEGMENT_END_STEP: int = 1_000
-"""The stride, in bases, of the inward search for a liftable segment end."""
-
-
-def _lift_segment_end(
-    lift_position: LiftPosition, chromosome: str, position: int, *, inward: int, limit: int
-) -> LiftedCoordinate | None:
-    """
-    Lift one end of a segment, moving inward to the nearest position that lifts.
-
-    Args:
-        lift_position: The lifter between the source and target builds.
-        chromosome: The segment's source contig.
-        position: The 1-based source position of the segment end.
-        inward: The direction into the segment: 1 from its start, -1 from its end.
-        limit: The farthest distance, in bases, to move inward.
-
-    Returns:
-        The lifted coordinate of the first position that lifts, or None when no
-        position within ``limit`` does.
-    """
-    for offset in range(0, limit + 1, _SEGMENT_END_STEP):
-        lifted = lift_position(chromosome, position + inward * offset)
-        if lifted is not None:
-            return lifted
-    return None
-
-
-def _lift_segment(
-    lift_position: LiftPosition | None,
-    segment: CopyNumberSegment,
-    context: TrackContext,
-) -> tuple[int, int]:
-    """
-    Lift both ends of a copy-number segment onto the target build.
-
-    A segment often ends in sequence that only one build has, next to a
-    centromere or telomere. Its boundaries are approximate, so an end that does
-    not lift moves inward to the nearest position that does, by at most 1 Mb and
-    never past the middle of the segment.
-
-    Args:
-        lift_position: The lifter, or None when the source and target builds match.
-        segment: The source segment.
-        context: The shared per-run context, used to name the builds in a failure.
-
-    Returns:
-        The 1-based first and last positions of the segment on the target build.
-
-    Raises:
-        LiftoverError: When either end fails to lift, or the ends lift to the
-            minus strand or out of order, which means the segment was rearranged
-            between builds.
-    """
-    if lift_position is None:
-        return segment.start, segment.end
-    limit = min(_SEGMENT_END_SEARCH, (segment.end - segment.start) // 2)
-    start = _lift_segment_end(
-        lift_position, segment.chromosome, segment.start, inward=1, limit=limit
-    )
-    end = _lift_segment_end(lift_position, segment.chromosome, segment.end, inward=-1, limit=limit)
-    if (
-        start is None
-        or end is None
-        or start.negative_strand
-        or end.negative_strand
-        or start.position >= end.position
-    ):
-        raise LiftoverError(
-            f"Could not lift the copy-number segment at {_segment_locus(segment)} "
-            f"from {context.source_build.grch_name} to {context.target_build.grch_name}."
-        )
-    return start.position, end.position
-
-
 def build_copy_number_record(
     segment: CopyNumberSegment,
     event: CopyNumberEvent,
     profile: CopyNumberProfile,
     context: TrackContext,
     *,
-    lift_position: LiftPosition | None,
     anchor_base: AnchorBase | None,
+    lifted_span: tuple[int, int] | None = None,
 ) -> VcfRecord:
     """
     Convert one altered copy-number segment into a symbolic-allele VCF record.
@@ -825,17 +748,16 @@ def build_copy_number_record(
         event: The alteration the segment carries against the profile's baseline.
         profile: The copy-number profile the segment belongs to.
         context: The shared per-run context.
-        lift_position: The lifter, or None when the source and target builds match.
         anchor_base: A callable returning the target reference base at POS, or
             None to write a placeholder ``N``.
+        lifted_span: The 1-based first and last positions of the segment, or of
+            one part of it, on the target build when it was lifted there, or
+            None when the source and target builds match.
 
     Returns:
         The record, with its contig in the unprefixed internal style.
-
-    Raises:
-        LiftoverError: When the segment cannot be lifted to the target build.
     """
-    start, end = _lift_segment(lift_position, segment, context)
+    start, end = lifted_span or (segment.start, segment.end)
     position = max(start - 1, 1)
     info: dict[str, InfoValue] = {"SVTYPE": str(event), "IMPRECISE": True}
     info["CN"] = round(segment.total_copies, 2)
@@ -849,7 +771,7 @@ def build_copy_number_record(
     info["SAMPLE_ID"] = context.sample_id
     info["SOURCE"] = context.source
     info["ORIGINAL_BUILD"] = context.source_build.grch_name
-    if lift_position is not None:
+    if lifted_span is not None:
         info["ORIGINAL_LOCUS"] = _segment_locus(segment)
         info["LIFTED"] = True
     if anchor_base is not None:
@@ -867,11 +789,73 @@ def build_copy_number_record(
     )
 
 
+def _shared_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the 1-based inclusive ranges that two or more of the spans cover, in order."""
+    boundaries = sorted([(start, 1) for start, _ in spans] + [(end + 1, -1) for _, end in spans])
+    shared: list[tuple[int, int]] = []
+    depth = 0
+    first = 0
+    for position, step in boundaries:
+        if depth == 1 and step > 0:
+            first = position
+        elif depth == 2 and step < 0:
+            shared.append((first, position - 1))
+        depth += step
+    return shared
+
+
+def _subtract(span: tuple[int, int], ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the parts of a 1-based inclusive span outside every one of some ordered ranges."""
+    start, end = span
+    parts: list[tuple[int, int]] = []
+    for low, high in ranges:
+        if high < start or low > end:
+            continue
+        if low > start:
+            parts.append((start, low - 1))
+        start = max(start, high + 1)
+    if start <= end:
+        parts.append((start, end))
+    return parts
+
+
+def _lift_segments(
+    profile: CopyNumberProfile, lift_interval: LiftInterval
+) -> list[list[tuple[int, int]]]:
+    """
+    Lift every segment of a profile, leaving out the target bases two segments lift onto.
+
+    Every segment is lifted, altered or not, so that a target base whose
+    counterpart sits in a segment at the baseline is not claimed by an altered
+    one. A target base that more than one segment lifts onto has no single
+    source copy number, so no segment keeps it.
+
+    Args:
+        profile: The cell line's copy-number profile.
+        lift_interval: The interval lifter between the source and target builds.
+
+    Returns:
+        The 1-based target spans of each segment, in the profile's segment order.
+    """
+    lifted = [
+        lift_interval(segment.chromosome, segment.start, segment.end)
+        for segment in profile.segments
+    ]
+    by_contig: dict[str, list[tuple[int, int]]] = {}
+    for segment, spans in zip(profile.segments, lifted, strict=True):
+        by_contig.setdefault(segment.chromosome, []).extend(spans)
+    shared = {contig: _shared_spans(spans) for contig, spans in by_contig.items()}
+    return [
+        [part for span in spans for part in _subtract(span, shared[segment.chromosome])]
+        for segment, spans in zip(profile.segments, lifted, strict=True)
+    ]
+
+
 def build_copy_number_records(
     profile: CopyNumberProfile,
     context: TrackContext,
     *,
-    lift_position: LiftPosition | None,
+    lift_interval: LiftInterval | None,
     anchor_base: AnchorBase | None,
     raise_on_liftover_fails: bool = False,
 ) -> tuple[list[VcfRecord], int]:
@@ -880,21 +864,23 @@ def build_copy_number_records(
 
     Only a segment that departs from the profile's baseline becomes a record: one
     with more or fewer copies, or one at the baseline copy number that has lost
-    heterozygosity. A segment that cannot be lifted is dropped with a warning,
-    like a mutation.
+    heterozygosity. A lifted segment becomes one record for each span it lifts
+    to, and a segment with no part that lifts is dropped with a warning, like a
+    mutation.
 
     Args:
         profile: The cell line's copy-number profile.
         context: The shared per-run context.
-        lift_position: The lifter, or None when the source and target builds match.
+        lift_interval: The interval lifter, or None when the source and target
+            builds match.
         anchor_base: A callable returning the target reference base, or None to
             write a placeholder ``N`` as each record's REF.
-        raise_on_liftover_fails: Raise :class:`LiftoverError` on a liftover failure
-            instead of dropping the segment with a warning.
+        raise_on_liftover_fails: Raise :class:`LiftoverError` when a segment has
+            no part that lifts, instead of dropping it with a warning.
 
     Returns:
         A tuple of the sorted records and the count of altered segments that were
-        dropped because they could not be lifted or sit on a contig that is not
+        dropped because no part of them lifts or they sit on a contig that is not
         part of the target build.
 
     Raises:
@@ -902,28 +888,38 @@ def build_copy_number_records(
             ``raise_on_liftover_fails`` is True.
     """
     order = contig_order(context.target_build)
+    lifted = _lift_segments(profile, lift_interval) if lift_interval is not None else None
     records: list[VcfRecord] = []
     dropped = 0
-    for segment, event in profile.alterations():
+    for index, segment in enumerate(profile.segments):
+        event = segment.event(profile.baseline)
+        if event is None:
+            continue
         if segment.chromosome not in order:
+            logger.warning(
+                f"Dropping copy-number segment at {_segment_locus(segment)}: "
+                f"its contig is not part of {context.target_build.grch_name}."
+            )
             dropped += 1
             continue
-        try:
-            record = build_copy_number_record(
-                segment,
-                event,
-                profile,
-                context,
-                lift_position=lift_position,
-                anchor_base=anchor_base,
+        spans: list[tuple[int, int] | None] = [None] if lifted is None else [*lifted[index]]
+        if not spans:
+            error = LiftoverError(
+                f"Could not lift the copy-number segment at {_segment_locus(segment)} "
+                f"from {context.source_build.grch_name} to {context.target_build.grch_name}: "
+                "no part of it aligns to a single place on the target build."
             )
-        except LiftoverError as error:
             if raise_on_liftover_fails:
-                raise
+                raise error
             logger.warning(f"Dropping copy-number segment: {error}")
             dropped += 1
             continue
-        records.append(record)
+        records.extend(
+            build_copy_number_record(
+                segment, event, profile, context, anchor_base=anchor_base, lifted_span=span
+            )
+            for span in spans
+        )
     return sort_records(records, context.target_build), dropped
 
 

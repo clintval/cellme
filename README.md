@@ -83,7 +83,10 @@ A segment at three copies is therefore a loss in the tetraploid line MOLT-4 and 
 A segment at the baseline copy number that keeps both parental haplotypes is not written.
 The segments are DepMap's absolute copy-number calls, made with [PureCN](https://github.com/lima1/PureCN) from whole-genome or whole-exome sequencing, so their boundaries are approximate and every record is flagged `IMPRECISE`.
 The profile, ploidy, and baseline are recorded in the `##cellme_copyNumberProfile`, `##cellme_ploidy`, and `##cellme_copyNumberBaseline` header lines.
-When a segment is lifted to another build, an end that has no counterpart there moves inward to the nearest position that lifts, by at most 1 Mb.
+When a segment is lifted to another build, the whole segment follows the UCSC chain alignment between the builds, not just its two ends.
+Each stretch of it that aligns in order, on either strand and with no unaligned gap over 100 kb, becomes its own record, and a stretch with under 100 kb aligned that holds less than 5% of the segment's aligned bases is left out.
+Target bases that two segments both lift onto have no single copy number, so neither record covers them.
+A segment with nothing left is dropped with a warning, which mostly happens next to centromeres and on the short arms of acrocentric chromosomes.
 DepMap publishes no absolute copy number for some cell lines; cellme then logs a warning and writes the mutations alone.
 Pass `--no-copy-number` to leave the copy-number records out.
 

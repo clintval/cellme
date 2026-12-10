@@ -16,6 +16,7 @@ from cellme.cbioportal import resolve_sample
 from cellme.cellosaurus import CellosaurusClient
 from cellme.cellosaurus import CellosaurusUnavailableError
 from cellme.cellosaurus import check_known_variants
+from cellme.chain import make_interval_lifter
 from cellme.copy_number import CopyNumberProfile
 from cellme.depmap import DEPMAP_24Q4
 from cellme.depmap import DepMapModel
@@ -289,12 +290,15 @@ def truth_track(
         segments, unplaced = build_copy_number_records(
             profile,
             context,
-            lift_position=lift_position,
+            lift_interval=make_interval_lifter(context.source_build, build),
             anchor_base=anchor_base,
             raise_on_liftover_fails=raise_on_liftover_fails,
         )
         if unplaced:
-            logger.warning(f"Dropped {unplaced} copy-number segments while building {str(build)!r}")
+            logger.warning(
+                f"Dropped {unplaced} of {len(profile.alterations())} altered copy-number "
+                f"segments while building {str(build)!r}"
+            )
         logger.info(
             f"Built {len(segments)} copy-number records against a baseline of "
             f"{profile.baseline} copies"

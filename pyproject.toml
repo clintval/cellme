@@ -13,7 +13,7 @@ license-files   = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies    = [
     "defopt>=6.4,<8.0",
-    "liftover>=1.3",
+    "liftover>=1.5",
     "pysam>=0.23",
     "rapidfuzz>=3.14.5",
     "requests>=2.32",
