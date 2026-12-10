@@ -15,6 +15,7 @@ from cellme.depmap import DepMapRelease
 from cellme.depmap import FigshareFile
 from cellme.depmap import MutationRow
 from cellme.depmap import NoMutationCallsError
+from cellme.depmap import ReleaseTableError
 from cellme.depmap import cache_directory
 from cellme.depmap import fetch_release_file
 from cellme.depmap import mutation_from_row
@@ -271,8 +272,37 @@ def test_read_models_treats_no_row_as_a_comment(tmp_path: Path) -> None:
 
 def test_read_models_rejects_a_table_missing_a_column(tmp_path: Path) -> None:
     row = {"ModelID": "ACH-000045", "CellLineName": "MV4-11", "StrippedCellLineName": "MV411"}
-    with pytest.raises(ValueError, match="CCLEName"):
+    missing = r"Missing from header: \['CCLEName', 'RRID', 'OncotreeLineage'\]"
+    with pytest.raises(ReleaseTableError, match=missing):
         read_models(_write_csv(tmp_path / "Model.csv", [row]))
+
+
+def test_read_models_rejects_a_short_row(tmp_path: Path) -> None:
+    path = tmp_path / "Model.csv"
+    path.write_text(
+        "ModelID,CellLineName,StrippedCellLineName,CCLEName,RRID,OncotreeLineage\n"
+        "ACH-000045,MV4-11,MV411\n"
+    )
+    with pytest.raises(ReleaseTableError, match="line 2"):
+        read_models(path)
+
+
+def test_read_models_skips_a_byte_order_mark_and_reads_a_quoted_comma(tmp_path: Path) -> None:
+    row = {
+        "ModelID": "ACH-000040",
+        "CellLineName": "G-292, clone A141B1",
+        "StrippedCellLineName": "G292CLONEA141B1",
+        "CCLEName": "",
+        "RRID": "CVCL_2909",
+        "OncotreeLineage": "Bone",
+    }
+    path = tmp_path / "Model.csv"
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+    (model,) = read_models(path)
+    assert (model.model_id, model.cell_line_name) == ("ACH-000040", "G-292, clone A141B1")
 
 
 def test_read_mutations_keeps_only_the_model(tmp_path: Path) -> None:
@@ -324,14 +354,14 @@ def test_read_mutations_reads_the_consequence_terms_in_order(tmp_path: Path) -> 
 def test_read_mutations_rejects_a_fractional_entrez_gene_id(tmp_path: Path) -> None:
     row = {**FLT3_ITD_CSV_ROW, "EntrezGeneID": "2322.7"}
     path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [row])
-    with pytest.raises(ValueError, match="entrez_gene_id"):
+    with pytest.raises(ReleaseTableError, match="field 'entrez_gene_id' of type int"):
         read_mutations(path, MV411)
 
 
 def test_read_mutations_rejects_a_malformed_cell_in_another_models_row(tmp_path: Path) -> None:
     other = {**FLT3_ITD_CSV_ROW, "ModelID": "ACH-000362", "Pos": "not-a-position"}
     path = _write_csv(tmp_path / "OmicsSomaticMutations.csv", [FLT3_ITD_CSV_ROW, other])
-    with pytest.raises(ValueError, match="position"):
+    with pytest.raises(ReleaseTableError, match=r"field 'position' .* in column 'Pos' on line 3"):
         read_mutations(path, MV411)
 
 
@@ -514,5 +544,21 @@ def test_read_copy_number_reads_every_loh_status(tmp_path: Path, status: str, lo
 
 def test_read_copy_number_rejects_an_unknown_loh_status(tmp_path: Path) -> None:
     tables = _copy_number_tables(tmp_path, [_segment_row("PR-exome", "3.0", "0.0", "loh")])
-    with pytest.raises(ValueError, match="loh_status"):
+    with pytest.raises(ReleaseTableError, match="field 'loh_status'"):
+        read_copy_number(**tables, model=MV411)
+
+
+def test_read_copy_number_rejects_a_malformed_cell_in_another_profiles_segment(
+    tmp_path: Path,
+) -> None:
+    segments = [_segment_row("PR-exome", "3.0"), _segment_row("PR-other", "many")]
+    tables = _copy_number_tables(tmp_path, segments)
+    with pytest.raises(ReleaseTableError, match=r"field 'total_copies' .* on line 3"):
+        read_copy_number(**tables, model=MV411)
+
+
+def test_read_copy_number_rejects_a_segment_table_missing_a_column(tmp_path: Path) -> None:
+    segment = {k: v for k, v in _segment_row("PR-exome", "3.0").items() if k != "LoHStatus"}
+    tables = _copy_number_tables(tmp_path, [segment])
+    with pytest.raises(ReleaseTableError, match=r"Missing from header: \['LoHStatus'\]"):
         read_copy_number(**tables, model=MV411)

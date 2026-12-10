@@ -3,7 +3,9 @@
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -291,9 +293,8 @@ class _DepMapReader(CsvReader[RecordType]):
     """
     A reader of one table of a DepMap release.
 
-    Every row is decoded, so a malformed cell anywhere in a table raises a
-    ``ValueError`` that names its line and field. No line is a comment, since a
-    release has none.
+    Each row is decoded as it is read, so a malformed cell raises a ``ValueError``
+    that gives its line and field. No line is a comment, since a release has none.
     """
 
     columns: ClassVar[Mapping[str, str]] = {}
@@ -306,6 +307,26 @@ class _DepMapReader(CsvReader[RecordType]):
             "comment_prefixes": (),
         }
         super().__init__(handle, **(defaults | options))
+
+
+class ReleaseTableError(ValueError):
+    """Raised when a cached DepMap release table has a missing column or a malformed cell."""
+
+
+@contextmanager
+def _release_table_errors() -> Iterator[None]:
+    """
+    Raise a :class:`ReleaseTableError` in place of a ``ValueError`` from reading a table.
+
+    Raises:
+        ReleaseTableError: When a column is missing or a row has a malformed cell.
+    """
+    try:
+        yield
+    except ValueError as error:
+        raise ReleaseTableError(
+            f"Cannot read a cached DepMap table: {error} Delete the file to download it again."
+        ) from error
 
 
 @dataclass(frozen=True)
@@ -343,8 +364,11 @@ def read_models(path: Path) -> list[DepMapModel]:
 
     Returns:
         The models in file order.
+
+    Raises:
+        ReleaseTableError: When a column is missing or a cell is malformed in any row.
     """
-    with _ModelReader.from_path(path) as reader:
+    with _release_table_errors(), _ModelReader.from_path(path) as reader:
         return [
             DepMapModel(
                 model_id=row.model_id,
@@ -578,10 +602,10 @@ def read_mutations(path: Path, model: DepMapModel) -> list[Mutation]:
     Raises:
         NoMutationCallsError: When the model has no calls in the table, which
             means it was not sequenced for this release.
-        ValueError: When a column is missing or a cell is malformed in any row,
-            not only in the model's rows.
+        ReleaseTableError: When a column is missing or a cell is malformed in
+            any row, not only in the model's rows.
     """
-    with _MutationReader.from_path(path) as reader:
+    with _release_table_errors(), _MutationReader.from_path(path) as reader:
         mutations = [mutation_from_row(row) for row in reader if row.model_id == model.model_id]
     if not mutations:
         raise NoMutationCallsError(
@@ -645,9 +669,9 @@ def _dna_profiles(profiles: Path, defaults: Path, model: DepMapModel) -> list[st
     Returns:
         The identifiers of the model's DNA profiles in preference order.
     """
-    with _DefaultProfileReader.from_path(defaults) as reader:
+    with _release_table_errors(), _DefaultProfileReader.from_path(defaults) as reader:
         preferred = {row.profile_id for row in reader if row.model_id == model.model_id}
-    with _ProfileReader.from_path(profiles) as reader:
+    with _release_table_errors(), _ProfileReader.from_path(profiles) as reader:
         datatypes = {
             row.profile_id: row.datatype
             for row in reader
@@ -732,7 +756,7 @@ class _SignatureReader(_DepMapReader[_SignatureRow], FixedRecordType):
 
 def _read_ploidy(signatures: Path, profile_id: str) -> float | None:
     """Read a profile's ploidy from a release's ``OmicsSignaturesProfile.csv``, when it has one."""
-    with _SignatureReader.from_path(signatures) as reader:
+    with _release_table_errors(), _SignatureReader.from_path(signatures) as reader:
         return next((row.ploidy for row in reader if row.profile_id == profile_id), None)
 
 
@@ -764,10 +788,14 @@ def read_copy_number(
     Returns:
         The model's copy-number profile, or None when the release has no absolute
         copy number for any of the model's profiles.
+
+    Raises:
+        ReleaseTableError: When a column is missing or a row read has a malformed
+            cell, which need not be one of the model's rows.
     """
     candidates = _dna_profiles(profiles, defaults, model)
     by_profile: dict[str, list[CopyNumberSegment]] = {}
-    with _SegmentReader.from_path(segments) as reader:
+    with _release_table_errors(), _SegmentReader.from_path(segments) as reader:
         for row in reader:
             if row.profile_id in candidates:
                 segment = _segment_from_row(row)

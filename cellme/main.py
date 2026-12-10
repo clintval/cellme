@@ -11,6 +11,7 @@ from rich_argparse import RawTextRichHelpFormatter
 
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import CellLineError
+from cellme.depmap import ReleaseTableError
 from cellme.sources import SourceOptionError
 from cellme.sources import SourceUnavailableError
 from cellme.tools.truth_track import truth_track
@@ -73,7 +74,7 @@ def run() -> None:
             parsers={GenomeBuild: GenomeBuild},
             argparse_kwargs={"formatter_class": RawTextRichHelpFormatter},
         )
-    except (CellLineError, SourceOptionError, SourceUnavailableError) as error:
+    except (CellLineError, ReleaseTableError, SourceOptionError, SourceUnavailableError) as error:
         _print_error(error)
         raise SystemExit(1) from error
     except TruthTrackError as error:
