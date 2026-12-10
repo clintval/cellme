@@ -27,6 +27,7 @@ from cellme.vcf import build_record
 from cellme.vcf import build_records
 from cellme.vcf import make_anchor_base
 from cellme.vcf import make_reference_lookup
+from cellme.vcf import sort_records
 from cellme.vcf import validate_reference_allele
 from cellme.vcf import write_vcf
 
@@ -330,6 +331,23 @@ def test_build_records_sorts_and_counts_drops() -> None:
     records, dropped = build_records(mutations, CONTEXT, lift_position=lift, anchor_base=None)
     assert dropped == 1
     assert [record.contig for record in records] == ["1", "17"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sort_records_breaks_position_ties_by_alleles(reverse: bool) -> None:
+    records = [
+        VcfRecord("1", 100, None, "A", "T", {}),
+        VcfRecord("1", 100, None, "A", "C", {}),
+        VcfRecord("1", 100, None, "AG", "A", {}),
+        VcfRecord("1", 50, None, "G", "A", {}),
+    ]
+    ordered = sort_records(reversed(records) if reverse else records, GenomeBuild.hg38)
+    assert [(r.position, r.reference_allele, r.alternate_allele) for r in ordered] == [
+        (50, "G", "A"),
+        (100, "A", "C"),
+        (100, "A", "T"),
+        (100, "AG", "A"),
+    ]
 
 
 def test_lifted_record_carries_original_locus_in_ucsc_format() -> None:

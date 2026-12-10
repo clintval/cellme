@@ -718,8 +718,7 @@ def build_records(
                 dropped += 1
                 continue
         records.append(record)
-    records.sort(key=lambda record: (order[record.contig], record.position))
-    return records, dropped
+    return sort_records(records, context.target_build), dropped
 
 
 def _segment_locus(segment: CopyNumberSegment) -> str:
@@ -925,13 +924,12 @@ def build_copy_number_records(
             dropped += 1
             continue
         records.append(record)
-    records.sort(key=lambda record: (order[record.contig], record.position))
-    return records, dropped
+    return sort_records(records, context.target_build), dropped
 
 
 def sort_records(records: Iterable[VcfRecord], build: GenomeBuild) -> list[VcfRecord]:
     """
-    Sort records into a build's contig order, then by position.
+    Sort records into a build's contig order, then by position, REF and ALT.
 
     Args:
         records: The records to sort, each with its contig in the internal style.
@@ -941,7 +939,15 @@ def sort_records(records: Iterable[VcfRecord], build: GenomeBuild) -> list[VcfRe
         The records in VCF order.
     """
     order = contig_order(build)
-    return sorted(records, key=lambda record: (order[record.contig], record.position))
+    return sorted(
+        records,
+        key=lambda record: (
+            order[record.contig],
+            record.position,
+            record.reference_allele,
+            record.alternate_allele,
+        ),
+    )
 
 
 _PRIMARY_ASSEMBLY_NAMES: tuple[str, ...] = tuple(
