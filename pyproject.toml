@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name            = "cellme"
 version         = "2.0.0"
-description     = "Convert a human cell line identifier into a truth-track VCF of its known mutations."
+description     = "Convert a human cell line identifier into a truth-track VCF of its known mutations and copy number."
 readme          = "README.md"
 authors         = [{ name="Clint Valentine", email="valentine.clint@gmail.com" }]
 license         = "MIT"
@@ -13,7 +13,7 @@ license-files   = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies    = [
     "defopt>=6.4,<8.0",
-    "liftover>=1.3",
+    "liftover>=1.5",
     "pysam>=0.23",
     "rapidfuzz>=3.14.5",
     "requests>=2.32",

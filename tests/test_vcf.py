@@ -9,6 +9,12 @@ import pytest
 from cellme.builds import ContigStyle
 from cellme.builds import GenomeBuild
 from cellme.cbioportal import Mutation
+from cellme.chain import LiftedInterval
+from cellme.chain import LiftInterval
+from cellme.copy_number import CopyNumberEvent
+from cellme.copy_number import CopyNumberProfile
+from cellme.copy_number import CopyNumberSegment
+from cellme.vcf import COPY_NUMBER_INFO_FIELDS
 from cellme.vcf import INFO_FIELDS
 from cellme.vcf import LiftedCoordinate
 from cellme.vcf import LiftoverError
@@ -17,11 +23,14 @@ from cellme.vcf import ReferenceMismatchError
 from cellme.vcf import TrackContext
 from cellme.vcf import VcfRecord
 from cellme.vcf import _percent_encode_info_value
+from cellme.vcf import build_copy_number_record
+from cellme.vcf import build_copy_number_records
 from cellme.vcf import build_header
 from cellme.vcf import build_record
 from cellme.vcf import build_records
 from cellme.vcf import make_anchor_base
 from cellme.vcf import make_reference_lookup
+from cellme.vcf import sort_records
 from cellme.vcf import validate_reference_allele
 from cellme.vcf import write_vcf
 
@@ -327,6 +336,23 @@ def test_build_records_sorts_and_counts_drops() -> None:
     assert [record.contig for record in records] == ["1", "17"]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sort_records_breaks_position_ties_by_alleles(reverse: bool) -> None:
+    records = [
+        VcfRecord("1", 100, None, "A", "T", {}),
+        VcfRecord("1", 100, None, "A", "C", {}),
+        VcfRecord("1", 100, None, "AG", "A", {}),
+        VcfRecord("1", 50, None, "G", "A", {}),
+    ]
+    ordered = sort_records(reversed(records) if reverse else records, GenomeBuild.hg38)
+    assert [(r.position, r.reference_allele, r.alternate_allele) for r in ordered] == [
+        (50, "G", "A"),
+        (100, "A", "C"),
+        (100, "A", "T"),
+        (100, "AG", "A"),
+    ]
+
+
 def test_lifted_record_carries_original_locus_in_ucsc_format() -> None:
     record = build_record(make_mutation(), CONTEXT, lift_position=add_offset, anchor_base=None)
     assert record is not None
@@ -556,6 +582,9 @@ def test_header_declares_reference_contigs_and_full_info_schema() -> None:
     assert "##contig=<ID=chr17,length=83257441>" in header_text
     for field in INFO_FIELDS:
         assert f"##INFO=<ID={field.key}," in header_text
+    assert "##ALT=" not in header_text
+    for field in COPY_NUMBER_INFO_FIELDS:
+        assert f"##INFO=<ID={field.key}," not in header_text
 
 
 def test_header_records_the_source_and_its_citation() -> None:
@@ -795,3 +824,236 @@ def test_written_vcf_has_no_whitespace_in_info(tmp_path: Path) -> None:
             continue
         info_field = line.split("\t")[7]
         assert " " not in info_field, f"whitespace found in INFO: {info_field}"
+
+
+LOSS = CopyNumberSegment("17", 443423, 10309479, 3.0, 1.0, False)
+NEUTRAL = CopyNumberSegment("17", 10390201, 20865761, 4.0, 2.0, False)
+NEUTRAL_LOH = CopyNumberSegment("9", 15174766, 32450162, 4.0, 0.0, True)
+GAIN = CopyNumberSegment("17", 40416626, 78439467, 5.0, None, False)
+TETRAPLOID = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, NEUTRAL, LOSS, NEUTRAL_LOH))
+
+
+def test_copy_number_record_is_a_symbolic_allele_anchored_before_the_segment() -> None:
+    record = build_copy_number_record(
+        LOSS,
+        CopyNumberEvent.DEL,
+        TETRAPLOID,
+        SAME_BUILD_CONTEXT,
+        anchor_base=None,
+    )
+    assert (record.contig, record.position, record.end) == ("17", 443422, 10309479)
+    assert (record.reference_allele, record.alternate_allele) == ("N", "<DEL>")
+    assert record.info == {
+        "SVTYPE": "DEL",
+        "IMPRECISE": True,
+        "CN": 3,
+        "ABSOLUTE_CN": 3.0,
+        "MINOR_CN": 1.0,
+        "CN_BASELINE": 4,
+        "PLOIDY": 4.24,
+        "CELL_LINE": "MOLT4",
+        "SAMPLE_ID": "MOLT4_HAEMATOPOIETIC_AND_LYMPHOID_TISSUE",
+        "SOURCE": "cBioPortal CCLE ccle_broad_2019",
+        "ORIGINAL_BUILD": "GRCh37",
+        "ANCHOR": "placeholder",
+    }
+
+
+def test_copy_number_record_reads_its_anchor_from_the_reference_and_flags_loh() -> None:
+    record = build_copy_number_record(
+        NEUTRAL_LOH,
+        CopyNumberEvent.CNV,
+        TETRAPLOID,
+        SAME_BUILD_CONTEXT,
+        anchor_base=lambda _chromosome, _position: "C",
+    )
+    assert (record.reference_allele, record.alternate_allele) == ("C", "<CNV>")
+    assert record.info["ANCHOR"] == "reference"
+    assert record.info["LOH"] is True
+    assert record.info["MINOR_CN"] == 0.0
+
+
+def test_copy_number_record_takes_its_lifted_span_and_keeps_the_source_locus() -> None:
+    record = build_copy_number_record(
+        GAIN,
+        CopyNumberEvent.DUP,
+        TETRAPLOID,
+        CONTEXT,
+        anchor_base=None,
+        lifted_span=(40516626, 78539467),
+    )
+    assert (record.position, record.end) == (40516625, 78539467)
+    assert record.info["ORIGINAL_LOCUS"] == "chr17:40416626-78439467"
+    assert record.info["LIFTED"] is True
+    assert "MINOR_CN" not in record.info
+
+
+def test_copy_number_records_keep_only_alterations_in_contig_order() -> None:
+    records, dropped = build_copy_number_records(
+        TETRAPLOID, SAME_BUILD_CONTEXT, lift_interval=None, anchor_base=None
+    )
+    assert dropped == 0
+    assert [(record.contig, record.alternate_allele) for record in records] == [
+        ("9", "<CNV>"),
+        ("17", "<DEL>"),
+        ("17", "<DUP>"),
+    ]
+
+
+def lift_by_start(spans: dict[int, list[tuple[int, int]]]) -> LiftInterval:
+    """Return an interval lifter that maps each segment, by its start, to fixed target spans."""
+
+    def lift(_contig: str, start: int, _end: int) -> LiftedInterval:
+        lifted = spans.get(start, [])
+        return LiftedInterval(lifted, sum(end - first + 1 for first, end in lifted))
+
+    return lift
+
+
+def test_copy_number_records_write_one_record_per_lifted_span() -> None:
+    lift = lift_by_start({GAIN.start: [(40516626, 50000000), (50300001, 78539467)]})
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN,))
+    records, dropped = build_copy_number_records(
+        profile, CONTEXT, lift_interval=lift, anchor_base=None
+    )
+    assert dropped == 0
+    assert [(record.position, record.end) for record in records] == [
+        (40516625, 50000000),
+        (50300000, 78539467),
+    ]
+    assert {record.info["ORIGINAL_LOCUS"] for record in records} == {"chr17:40416626-78439467"}
+
+
+def test_copy_number_records_leave_out_target_bases_two_segments_lift_onto() -> None:
+    lift = lift_by_start({
+        GAIN.start: [(40000001, 80000000)],
+        NEUTRAL.start: [(50000001, 50100000)],
+        LOSS.start: [(100001, 10000000), (79000001, 81000000)],
+        NEUTRAL_LOH.start: [(15000001, 32000000)],
+    })
+    records, dropped = build_copy_number_records(
+        TETRAPLOID, CONTEXT, lift_interval=lift, anchor_base=None
+    )
+    assert dropped == 0
+    assert [(r.contig, r.alternate_allele, r.position, r.end) for r in records] == [
+        ("9", "<CNV>", 15000000, 32000000),
+        ("17", "<DEL>", 100000, 10000000),
+        ("17", "<DUP>", 40000000, 50000000),
+        ("17", "<DUP>", 50100000, 79000000),
+        ("17", "<DEL>", 80000000, 81000000),
+    ]
+
+
+SECOND_GAIN = CopyNumberSegment("17", 79000001, 80000000, 5.2, None, False)
+
+
+def test_copy_number_records_give_shared_bases_to_the_first_segment_with_the_same_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lift = lift_by_start({
+        GAIN.start: [(1, 1_000_000)],
+        SECOND_GAIN.start: [(500_001, 1_500_000)],
+        LOSS.start: [(900_001, 2_000_000)],
+    })
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, SECOND_GAIN, LOSS))
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            profile, CONTEXT, lift_interval=lift, anchor_base=None
+        )
+    assert [(r.alternate_allele, r.position, r.end) for r in records] == [
+        ("<DUP>", 1, 900_000),
+        ("<DEL>", 1_500_000, 2_000_000),
+    ]
+    assert dropped == 0
+    assert caplog.text == ""
+
+
+def test_copy_number_records_drop_a_part_left_too_small_by_shared_bases(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lift = lift_by_start({
+        GAIN.start: [(40_000_001, 80_000_000)],
+        NEUTRAL.start: [(40_000_011, 80_000_000)],
+    })
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (GAIN, NEUTRAL))
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            profile, CONTEXT, lift_interval=lift, anchor_base=None
+        )
+    assert (records, dropped) == ([], 1)
+    assert "chr17:40416626-78439467" in caplog.text
+
+
+def test_copy_number_record_starts_at_the_first_base_of_a_contig() -> None:
+    segment = CopyNumberSegment("17", 1, 500000, 3.0, 1.0, False)
+    record = build_copy_number_record(
+        segment, CopyNumberEvent.DEL, TETRAPLOID, SAME_BUILD_CONTEXT, anchor_base=None
+    )
+    assert (record.position, record.end) == (1, 500000)
+
+
+def test_copy_number_record_rounds_its_whole_copies_from_the_written_copy_number() -> None:
+    segment = CopyNumberSegment("17", 1001, 2000, 10.498, None, False)
+    record = build_copy_number_record(
+        segment, CopyNumberEvent.DUP, TETRAPLOID, SAME_BUILD_CONTEXT, anchor_base=None
+    )
+    assert (record.info["ABSOLUTE_CN"], record.info["CN"]) == (10.5, 11)
+
+
+def test_copy_number_records_keep_spans_that_only_touch() -> None:
+    lift = lift_by_start({LOSS.start: [(1001, 2000)], GAIN.start: [(2001, 3000)]})
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (LOSS, GAIN))
+    records, _ = build_copy_number_records(profile, CONTEXT, lift_interval=lift, anchor_base=None)
+    assert [(record.position, record.end) for record in records] == [(1000, 2000), (2000, 3000)]
+
+
+def test_copy_number_records_drop_a_segment_off_the_target_build(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unplaced = CopyNumberSegment("GL000192.1", 1, 500000, 1.0, 0.0, True)
+    profile = CopyNumberProfile("PR-JIWarm", 4.2399, (unplaced, GAIN))
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            profile, SAME_BUILD_CONTEXT, lift_interval=None, anchor_base=None
+        )
+    assert ([record.contig for record in records], dropped) == (["17"], 1)
+    assert "chrGL000192.1:1-500000" in caplog.text
+
+
+def test_copy_number_records_drop_a_segment_that_does_not_lift(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lift = lift_by_start({NEUTRAL_LOH.start: [(15274766, 32550162)]})
+    with caplog.at_level(logging.WARNING, logger="cellme"):
+        records, dropped = build_copy_number_records(
+            TETRAPLOID, CONTEXT, lift_interval=lift, anchor_base=None
+        )
+    assert ([record.contig for record in records], dropped) == (["9"], 2)
+    assert "chr17:443423-10309479" in caplog.text
+
+
+def test_header_declares_the_copy_number_alleles_and_profile() -> None:
+    header_text = str(build_header(SAME_BUILD_CONTEXT, "0.1.0", copy_number=TETRAPLOID))
+    for allele in ("DEL", "DUP", "CNV"):
+        assert f"##ALT=<ID={allele}," in header_text
+    assert "##cellme_copyNumberProfile=PR-JIWarm" in header_text
+    assert "##cellme_ploidy=4.24" in header_text
+    assert "##cellme_copyNumberBaseline=4" in header_text
+    for field in COPY_NUMBER_INFO_FIELDS:
+        assert f"##INFO=<ID={field.key}," in header_text
+    assert "cellme_ploidy" not in str(build_header(SAME_BUILD_CONTEXT, "0.1.0"))
+
+
+def test_written_copy_number_record_spans_to_its_end(tmp_path: Path) -> None:
+    records, _ = build_copy_number_records(
+        TETRAPLOID, SAME_BUILD_CONTEXT, lift_interval=None, anchor_base=None
+    )
+    output = tmp_path / "out.vcf.gz"
+    header = build_header(SAME_BUILD_CONTEXT, "0.1.0", copy_number=TETRAPLOID)
+    write_vcf(records, header, output)
+    with pysam.VariantFile(str(output)) as vcf:
+        (loss,) = list(vcf.fetch("chr17", 7_661_778, 7_687_550))
+    assert (loss.pos, loss.stop, loss.alts) == (443422, 10309479, ("<DEL>",))
+    assert (loss.info["SVTYPE"], loss.info["CN"], loss.info["MINOR_CN"]) == ("DEL", 3, 1.0)
+    assert loss.info["ABSOLUTE_CN"] == 3.0
+    assert loss.info["IMPRECISE"] is True
