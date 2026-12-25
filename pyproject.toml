@@ -45,8 +45,8 @@ cellme = "cellme.main:run"
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.7",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "pytest>=8.4,<10.0",
     "pytest-cov>=6.2,<8.0",
     "pytest-mock ~=3.14",
